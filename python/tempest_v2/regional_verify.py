@@ -1302,6 +1302,9 @@ def load_ifs_analysis_dataset(
     if "gh" not in data_vars and "z" in data_vars:
         dims, arr_z = data_vars["z"]
         data_vars["gh"] = (dims, (arr_z / np.float32(GRAVITY_M_S2)).astype(np.float32))
+    if "z" not in data_vars and "gh" in data_vars:
+        dims, arr_gh = data_vars["gh"]
+        data_vars["z"] = (dims, (arr_gh * np.float32(GRAVITY_M_S2)).astype(np.float32))
 
     return xr.Dataset(
         data_vars=data_vars,
