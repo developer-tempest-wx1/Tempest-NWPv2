@@ -105,6 +105,17 @@ def main() -> None:
         default=3.0,
         help="ECMWF LBC cadence [h] for --mode lam_ecmwf_lbc (default: 3.0)",
     )
+    parser.add_argument(
+        "--ecmwf-source",
+        choices=["auto", "google", "ecmwf", "aws", "azure"],
+        default="auto",
+        help="ECMWF Open Data mirror for LBC/IC downloads (default: auto fallback google->ecmwf->azure->aws)",
+    )
+    parser.add_argument(
+        "--download-lbc",
+        action="store_true",
+        help="Download time-varying ECMWF LBC steps even when local --sfc-grib/--pl-grib IC files are supplied",
+    )
     parser.add_argument("--lbc-dir", type=Path, default=None, help="Optional prebuilt LBC WX-1 directory")
     parser.add_argument("--lbc-cache-dir", type=Path, default=None, help="Shared GRIB2 cache dir across LAM domains")
     parser.add_argument("--era5-cache-dir", type=Path, default=None, help="Shared ARCO-ERA5 regional WX-1 cache dir for --mode lam_era5_hindcast")
@@ -261,7 +272,8 @@ def main() -> None:
             lbc_cache_dir=args.lbc_cache_dir,
             lbc_resol=args.lbc_resol,
             lbc_interval_hours=args.lbc_interval_hours,
-            download_lbc=args.download_live or (args.lbc_dir is None and (sfc_grib is None or pl_grib is None)),
+            download_lbc=args.download_lbc or args.download_live or (args.lbc_dir is None and (sfc_grib is None or pl_grib is None)),
+            ecmwf_source=args.ecmwf_source,
             enable_ocean_si3=use_ocean,
             include_3d_diagnostics=include_3d_diag,
             osisaf_wx1_path=args.osisaf_wx1,

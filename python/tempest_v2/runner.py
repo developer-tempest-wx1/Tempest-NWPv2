@@ -2219,7 +2219,7 @@ def run_ecmwf_lbc_lam_pipeline(
     lbc_resol: str = "auto",
     lbc_interval_hours: float = 3.0,
     download_lbc: bool = True,
-    ecmwf_source: str = "azure",
+    ecmwf_source: str = "auto",
     enable_ocean_si3: bool = True,
     include_3d_diagnostics: bool = True,
     ocean_nz: int = 16,
@@ -2311,6 +2311,8 @@ def run_ecmwf_lbc_lam_pipeline(
             source=ecmwf_source,
             grib_cache_dir=eff_cache_dir,
             need_ic_grib=need_ic_grib,
+            local_ic_sfc=sfc_grib,
+            local_ic_pl=pl_grib,
         )
         plan = prep["plan"]
         if need_ic_grib and prep.get("ic_sfc_grib") is not None and prep.get("ic_pl_grib") is not None:
@@ -2318,12 +2320,14 @@ def run_ecmwf_lbc_lam_pipeline(
             pl_grib = prep["ic_pl_grib"]
         lbc_meta = {
             "source": "ecmwf_opendata",
+            "mirror": plan.source,
             "resol": plan.resol,
             "ecmwf_cycle_utc": plan.ecmwf_cycle_utc.isoformat(),
             "lead_offset_hours": float(plan.lead_offset_hours),
             "ecmwf_steps": list(plan.ecmwf_steps),
             "ic_step": int(plan.ic_step),
             "lbc_dir": str(eff_lbc_dir),
+            "grib_cache_dir": str(prep.get("grib_cache_dir", eff_cache_dir)),
             "lbc_files": [str(p) for p in prep["lbc_paths"]],
         }
     elif sfc_grib is not None and pl_grib is not None:

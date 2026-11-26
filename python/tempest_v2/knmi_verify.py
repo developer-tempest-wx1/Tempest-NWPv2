@@ -48,6 +48,8 @@ logger = logging.getLogger("tempest_v2.knmi_verify")
 _LEAD_RE = re.compile(r"_T\+([0-9]+(?:\.[0-9]+)?)h\.wx1$")
 _IFS_SFC_RE = re.compile(r"(\d{8})_(\d{2})Z_sfc_step(\d+)")
 
+HOURLY_DATASET = "hourly-in-situ-meteorological-observations"
+HOURLY_VERSION = "1.0"
 HOURLY_VALIDATED_DATASET = "hourly-in-situ-meteorological-observations-validated"
 HOURLY_VALIDATED_VERSION = "1.0"
 
@@ -114,6 +116,15 @@ def _snap_hourly_utc(dt: datetime.datetime, tolerance_s: float = 300.0) -> Optio
     if abs((u - nearest).total_seconds()) <= float(tolerance_s):
         return nearest
     return None
+
+
+def _hourly_filename(valid_time_utc: datetime.datetime) -> Optional[str]:
+    """Return KNMI hourly NetCDF filename covering `[HH:00, HH+1:00]` ending at `valid_time_utc`."""
+    snap = _snap_hourly_utc(valid_time_utc)
+    if snap is None:
+        return None
+    interval_start = snap - datetime.timedelta(hours=1)
+    return f"hourly-observations-{interval_start:%Y%m%d-%H}.nc"
 
 
 def _hourly_validated_filename(valid_time_utc: datetime.datetime) -> Optional[str]:
@@ -238,6 +249,19 @@ def fetch_knmi_10min_netcdf(
     snap = _snap_10min_utc(valid_time_utc)
     fname = f"KMDS__OPER_P___10M_OBS_L2_{snap:%Y%m%d%H%M}.nc"
     return _download_knmi_dataset_file(DATASET_NAME, DATASET_VERSION, fname, cache_dir, api_key=api_key)
+
+
+def fetch_knmi_hourly_netcdf(
+    valid_time_utc: datetime.datetime,
+    cache_dir: Path | str,
+    *,
+    api_key: Optional[str] = None,
+) -> Optional[Path]:
+    """Download (or reuse cached) official KNMI hourly NetCDF (`hourly-in-situ-meteorological-observations`)."""
+    fname = _hourly_filename(valid_time_utc)
+    if fname is None:
+        return None
+    return _download_knmi_dataset_file(HOURLY_DATASET, HOURLY_VERSION, fname, cache_dir, api_key=api_key)
 
 
 def fetch_knmi_hourly_validated_netcdf(
@@ -456,10 +480,20 @@ def load_knmi_10min_stations(nc_path: Path | str) -> List[Dict[str, Any]]:
     return rows
 
 
-def load_knmi_hourly_validated_stations(nc_path: Path | str) -> List[Dict[str, Any]]:
-    """Parse KNMI hourly validated NetCDF (`hourly-in-situ-meteorological-observations-validated` v1.0)."""
+def load_knmi_hourly_validated_stations(
+    nc_path: Path | str,
+    *,
+    obs_source: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Parse KNMI hourly (`hourly` or `hourly-validated` v1.0) NetCDF into normalized station dicts."""
+    p = Path(nc_path)
+    src_tag = obs_source or (
+        "hourly"
+        if ("hourly-observations-" in p.name and "validated" not in p.name)
+        else "hourly-validated"
+    )
     rows: List[Dict[str, Any]] = []
-    with nc.Dataset(Path(nc_path)) as ds:
+    with nc.Dataset(p) as ds:
         stn_var = ds.variables.get("station")
         n_stn = len(stn_var) if stn_var is not None else 0
         if n_stn == 0:
@@ -542,7 +576,7 @@ def load_knmi_hourly_validated_stations(nc_path: Path | str) -> List[Dict[str, A
                 precip_1h_mm=rh_1h_mm,
                 sw_down_wm2=sw_wm2,
                 tcc=tcc_val,
-                obs_source="hourly-validated",
+                obs_source=src_tag,
                 obs_fog_w1=obs_fog_w1,
                 obs_rain_w2=obs_rain_w2,
                 obs_snow_w3=obs_snow_w3,
@@ -559,13 +593,16 @@ def load_knmi_hourly_validated_stations(nc_path: Path | str) -> List[Dict[str, A
 
 
 def load_knmi_stations(nc_path: Path | str) -> List[Dict[str, Any]]:
-    """Auto-detect NetCDF schema (`hourly-validated` vs `10min`) and parse station dicts."""
+    """Auto-detect NetCDF schema (`hourly` / `hourly-validated` vs `10min`) and parse station dicts."""
     p = Path(nc_path)
     with nc.Dataset(p) as ds:
         is_hv = ("T" in ds.variables and "ta" not in ds.variables) or (
-            "hourly-observations-validated" in p.name and "ta" not in ds.variables
+            "hourly-observations" in p.name and "ta" not in ds.variables
         )
-    return load_knmi_hourly_validated_stations(p) if is_hv else load_knmi_10min_stations(p)
+    if not is_hv:
+        return load_knmi_10min_stations(p)
+    src_tag = "hourly" if ("hourly-observations-" in p.name and "validated" not in p.name) else "hourly-validated"
+    return load_knmi_hourly_validated_stations(p, obs_source=src_tag)
 
 
 def load_knmi_hourly_precip_mm(
@@ -1380,6 +1417,8 @@ def _auto_discover_ifs_dir(run_base: Path, manifest: Optional[Dict[str, Any]]) -
     """Locate cached ECMWF IFS GRIB2 directory matching a run's `manifest.json`."""
     candidates: List[Path] = []
     lbc = manifest.get("lbc") if isinstance(manifest, dict) else None
+    if isinstance(lbc, dict) and lbc.get("grib_cache_dir"):
+        candidates.append(Path(str(lbc["grib_cache_dir"])))
     if isinstance(lbc, dict) and lbc.get("ecmwf_cycle_utc"):
         try:
             cyc_dt = _to_utc(datetime.datetime.fromisoformat(str(lbc["ecmwf_cycle_utc"]).replace("Z", "+00:00")))
@@ -2351,9 +2390,9 @@ def verify_run_against_knmi(
     radar_cache_dir: Optional[Path | str] = None,
     radar_hourly_fetcher: Optional[Callable[[datetime.datetime, Any], Optional[np.ndarray]]] = None,
 ) -> Dict[str, Any]:
-    """Verify every available forecast `.wx1` step against KNMI in-situ observations (`10min` or `hourly-validated`)."""
-    if obs_source not in ("auto", "10min", "hourly-validated"):
-        raise ValueError(f"Unsupported obs_source {obs_source!r}; expected 'auto', '10min', or 'hourly-validated'")
+    """Verify every available forecast `.wx1` step against KNMI in-situ observations (`10min`, `hourly`, or `hourly-validated`)."""
+    if obs_source not in ("auto", "10min", "hourly", "hourly-validated"):
+        raise ValueError(f"Unsupported obs_source {obs_source!r}; expected 'auto', '10min', 'hourly', or 'hourly-validated'")
 
     items, manifest = discover_forecast_wx1(input_path)
     if max_lead_hours is not None:
@@ -2377,15 +2416,22 @@ def verify_run_against_knmi(
             return fetcher(valid_dt, cdir)
         if obs_source == "hourly-validated":
             return fetch_knmi_hourly_validated_netcdf(valid_dt, cdir, api_key=api_key)
+        if obs_source == "hourly":
+            return fetch_knmi_hourly_netcdf(valid_dt, cdir, api_key=api_key)
         if obs_source == "10min":
             return fetch_knmi_10min_netcdf(valid_dt, cdir, api_key=api_key)
 
         u_dt = _to_utc(valid_dt)
         hv_fname = _hourly_validated_filename(u_dt)
+        hr_fname = _hourly_filename(u_dt)
         if hv_fname is not None:
             hv_p = cdir / hv_fname
             if hv_p.is_file() and hv_p.stat().st_size > 1024:
                 return hv_p
+        if hr_fname is not None:
+            hr_p = cdir / hr_fname
+            if hr_p.is_file() and hr_p.stat().st_size > 1024:
+                return hr_p
         m10_p = cdir / f"KMDS__OPER_P___10M_OBS_L2_{_snap_10min_utc(u_dt):%Y%m%d%H%M}.nc"
         if m10_p.is_file() and m10_p.stat().st_size > 1024:
             return m10_p
@@ -2395,12 +2441,18 @@ def verify_run_against_knmi(
             p = fetch_knmi_hourly_validated_netcdf(u_dt, cdir, api_key=api_key)
             if p is not None:
                 return p
+            p = fetch_knmi_hourly_netcdf(u_dt, cdir, api_key=api_key)
+            if p is not None:
+                return p
             return fetch_knmi_10min_netcdf(u_dt, cdir, api_key=api_key)
         p = fetch_knmi_10min_netcdf(u_dt, cdir, api_key=api_key)
         if p is not None:
             return p
         if hv_fname is not None:
-            return fetch_knmi_hourly_validated_netcdf(u_dt, cdir, api_key=api_key)
+            p = fetch_knmi_hourly_validated_netcdf(u_dt, cdir, api_key=api_key)
+            if p is not None:
+                return p
+            return fetch_knmi_hourly_netcdf(u_dt, cdir, api_key=api_key)
         return None
 
     eff_ifs_dir = Path(ifs_grib_dir) if ifs_grib_dir is not None else (_auto_discover_ifs_dir(run_base, manifest) if compare_ifs else None)
@@ -2501,7 +2553,11 @@ def verify_run_against_knmi(
         src_kind = (
             stations[0].get("obs_source", "10min")
             if stations
-            else ("hourly-validated" if "hourly-observations-validated" in nc_path.name else "10min")
+            else (
+                "hourly-validated"
+                if "hourly-observations-validated" in nc_path.name
+                else ("hourly" if "hourly-observations-" in nc_path.name else "10min")
+            )
         )
         used_sources.add(src_kind)
 
@@ -2511,7 +2567,7 @@ def verify_run_against_knmi(
             obs_1h_map = load_knmi_hourly_precip_mm(valid_dt, eff_cache, api_key=api_key, fetcher=fetcher)
 
         dt_h = (lead_h - prev_lead_h) if (prev_lead_h is not None and lead_h > prev_lead_h) else 1.0
-        avg_sw = src_kind == "hourly-validated" and lead_h > 0.0 and prev_sw_down is not None and abs(dt_h - 1.0) < 0.25
+        avg_sw = src_kind in ("hourly", "hourly-validated") and lead_h > 0.0 and prev_sw_down is not None and abs(dt_h - 1.0) < 0.25
         matched, grid = sample_wx1_at_stations(
             wx1_path,
             stations,
@@ -2539,7 +2595,7 @@ def verify_run_against_knmi(
             row["lead_hours"] = lead_h
             row["valid_time_utc"] = valid_dt.isoformat()
             if (
-                src_kind == "hourly-validated"
+                src_kind in ("hourly", "hourly-validated")
                 and lead_h > 0.0
                 and had_prev_precip
                 and abs(dt_h - 1.0) < 0.25
@@ -2696,7 +2752,11 @@ def verify_run_against_knmi(
 
         if make_maps:
             tag = f"{int(round(lead_h)):03d}" if abs(lead_h - round(lead_h)) < 1e-4 else f"{lead_h:06.2f}"
-            obs_label_hr = "KNMI hourly-validated" if src_kind == "hourly-validated" else "KNMI 10-min"
+            obs_label_hr = (
+                "KNMI hourly-validated"
+                if src_kind == "hourly-validated"
+                else ("KNMI hourly" if src_kind == "hourly" else "KNMI 10-min")
+            )
             mp = plot_hourly_verification_map(
                 maps_dir / f"knmi_map_T+{tag}h.png",
                 lead_h,
@@ -2801,6 +2861,8 @@ def verify_run_against_knmi(
 
     if used_sources == {"hourly-validated"}:
         obs_label = "KNMI hourly-validated"
+    elif used_sources == {"hourly"}:
+        obs_label = "KNMI hourly"
     elif used_sources == {"10min"} or not used_sources:
         obs_label = "KNMI 10-min"
     else:

@@ -817,7 +817,7 @@ def ecmwf_grib_to_domain_state(
     pl_p = Path(pl_grib)
     if soil_grib is None:
         cand_soil = Path(str(sfc_p).replace("_sfc_", "_soil_"))
-        if cand_soil.is_file():
+        if cand_soil != sfc_p and cand_soil.is_file():
             soil_grib = cand_soil
     if meta_json is None:
         cand_meta = Path(str(sfc_p).replace("_sfc_", "_").replace(".grib2", "_metadata.json"))
@@ -957,49 +957,52 @@ def ecmwf_grib_to_domain_state(
         surf["t_skin"] = np.where(is_ocean, surf["sst_bulk"], surf["t_skin"]).astype(np.float32)
     surf["lake_tbot"] = np.clip(skt_h - 1.5, 273.15, 305.0).astype(np.float32)
 
-    if soil_grib is not None and Path(soil_grib).is_file():
-        sol_vars = _read_cfgrib_var_map(Path(soil_grib))
-        sot_key = next((k for k in ("sot", "stl1", "st") if k in sol_vars), None)
-        vsw_key = next((k for k in ("vsw", "swvl1", "swvl") if k in sol_vars), None)
-        if sot_key is not None:
-            da, la, lo = sol_vars[sot_key]
-            arr = np.asarray(da.values, dtype=np.float64)
-            while arr.ndim > 3:
-                arr = arr[0]
-            if arr.ndim == 2:
-                arr = np.broadcast_to(arr[None, :, :], (4, arr.shape[0], arr.shape[1]))
-            arr = np.where((arr < 150.0) | (arr > 360.0), np.nan, arr)
-            surf["soil_t"] = np.clip(_regrid_latlon_field(arr[:4], la, lo, spec, fill_nan_value=float(np.mean(t2m_h))), 210.0, 340.0).astype(np.float32)
-        if vsw_key is not None:
-            da, la, lo = sol_vars[vsw_key]
-            arr = np.asarray(da.values, dtype=np.float64)
-            while arr.ndim > 3:
-                arr = arr[0]
-            if arr.ndim == 2:
-                arr = np.broadcast_to(arr[None, :, :], (4, arr.shape[0], arr.shape[1]))
-            arr = np.where((arr < 0.0) | (arr > 0.9), np.nan, arr)
-            if "lsm" in sfc_vars:
-                lsm_sol = np.asarray(sfc_vars["lsm"][0].values, dtype=np.float64)
-                while lsm_sol.ndim > 2:
-                    lsm_sol = lsm_sol[0]
-                if lsm_sol.shape == arr.shape[1:] and np.any(lsm_sol >= 0.5):
-                    arr = np.where(lsm_sol[None, :, :] >= 0.5, arr, np.nan)
-            raw_sm = np.clip(_regrid_latlon_field(arr[:4], la, lo, spec, fill_nan_value=0.28), 0.01, 0.85)
-            if surface_static is not None and "soil_type" in surface_static:
-                slt_key = next((k for k in ("slt", "soil_type") if k in sfc_vars), None)
-                slt_child = None
-                if slt_key is not None:
-                    s_da, s_la, s_lo = sfc_vars[slt_key]
-                    s_arr = np.asarray(s_da.values, dtype=np.float64)
-                    while s_arr.ndim > 2:
-                        s_arr = s_arr[0]
-                    slt_child = np.rint(_regrid_latlon_field(s_arr, s_la, s_lo, spec, fill_nan_value=2.0))
-                surf["soil_m"] = remap_ecmwf_swvl_via_smi(raw_sm, surface_static["soil_type"], src_soil_type=slt_child)
-            else:
-                surf["soil_m"] = np.clip(raw_sm, 0.02, 0.77).astype(np.float32)
+    sol_vars = (
+        _read_cfgrib_var_map(Path(soil_grib))
+        if (soil_grib is not None and Path(soil_grib).is_file())
+        else sfc_vars
+    )
+    sot_key = next((k for k in ("sot", "stl1", "st") if k in sol_vars), None)
+    vsw_key = next((k for k in ("vsw", "swvl1", "swvl") if k in sol_vars), None)
+    if sot_key is not None:
+        da, la, lo = sol_vars[sot_key]
+        arr = np.asarray(da.values, dtype=np.float64)
+        while arr.ndim > 3:
+            arr = arr[0]
+        if arr.ndim == 2:
+            arr = np.broadcast_to(arr[None, :, :], (4, arr.shape[0], arr.shape[1]))
+        arr = np.where((arr < 150.0) | (arr > 360.0), np.nan, arr)
+        surf["soil_t"] = np.clip(_regrid_latlon_field(arr[:4], la, lo, spec, fill_nan_value=float(np.mean(t2m_h))), 210.0, 340.0).astype(np.float32)
     else:
         for layer in range(4):
             surf["soil_t"][layer] = surf["t_skin"]
+    if vsw_key is not None:
+        da, la, lo = sol_vars[vsw_key]
+        arr = np.asarray(da.values, dtype=np.float64)
+        while arr.ndim > 3:
+            arr = arr[0]
+        if arr.ndim == 2:
+            arr = np.broadcast_to(arr[None, :, :], (4, arr.shape[0], arr.shape[1]))
+        arr = np.where((arr < 0.0) | (arr > 0.9), np.nan, arr)
+        if "lsm" in sfc_vars:
+            lsm_sol = np.asarray(sfc_vars["lsm"][0].values, dtype=np.float64)
+            while lsm_sol.ndim > 2:
+                lsm_sol = lsm_sol[0]
+            if lsm_sol.shape == arr.shape[1:] and np.any(lsm_sol >= 0.5):
+                arr = np.where(lsm_sol[None, :, :] >= 0.5, arr, np.nan)
+        raw_sm = np.clip(_regrid_latlon_field(arr[:4], la, lo, spec, fill_nan_value=0.28), 0.01, 0.85)
+        if surface_static is not None and "soil_type" in surface_static:
+            slt_key = next((k for k in ("slt", "soil_type") if k in sfc_vars), None)
+            slt_child = None
+            if slt_key is not None:
+                s_da, s_la, s_lo = sfc_vars[slt_key]
+                s_arr = np.asarray(s_da.values, dtype=np.float64)
+                while s_arr.ndim > 2:
+                    s_arr = s_arr[0]
+                slt_child = np.rint(_regrid_latlon_field(s_arr, s_la, s_lo, spec, fill_nan_value=2.0))
+            surf["soil_m"] = remap_ecmwf_swvl_via_smi(raw_sm, surface_static["soil_type"], src_soil_type=slt_child)
+        else:
+            surf["soil_m"] = np.clip(raw_sm, 0.02, 0.77).astype(np.float32)
 
     if surface_static is not None and "bathy_depth_m" in surface_static:
         d = np.asarray(surface_static["bathy_depth_m"], dtype=np.float32)

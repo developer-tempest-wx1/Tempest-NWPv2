@@ -127,6 +127,9 @@ def plan_ecmwf_lbc_steps(
     )
 
 
+ECMWF_SOURCE_FALLBACK_ORDER: Tuple[str, ...] = ("google", "ecmwf", "azure", "aws")
+
+
 def _default_ecmwf_latest_fn(source: str) -> Callable[[str, int], datetime.datetime]:
     from ecmwf.opendata import Client
 
@@ -147,68 +150,71 @@ def resolve_ecmwf_lbc_plan(
     *,
     resol: str = "auto",
     lbc_interval_hours: float = 3.0,
-    source: str = "azure",
+    source: str = "auto",
     max_0p1_age_hours: float = 18.0,
     latest_fn: Optional[Callable[[str, int], datetime.datetime]] = None,
 ) -> ECMWFLBCPlan:
     """Resolve the newest complete ECMWF Open Data cycle (`0p1` default, `0p25` fallback)."""
     tgt_dt = _to_utc(target_init_utc)
     tgt_floor = tgt_dt.replace(hour=(tgt_dt.hour // 6) * 6, minute=0, second=0, microsecond=0)
-    query_latest = latest_fn if latest_fn is not None else _default_ecmwf_latest_fn(source)
+    src_seq = ECMWF_SOURCE_FALLBACK_ORDER if str(source).strip().lower() == "auto" else (str(source).strip(),)
     resol_seq = ("0p1", "0p25") if resol == "auto" else (resol,)
 
     errors: List[str] = []
-    for r in resol_seq:
-        try:
-            latest_c0 = _to_utc(query_latest(r, 0)).replace(minute=0, second=0, microsecond=0)
-        except Exception as exc:
-            errors.append(f"{r} latest(step=0) failed: {exc}")
-            continue
-
-        cand0 = min(latest_c0, tgt_floor)
-        for k in range(4):
-            cand = cand0 - datetime.timedelta(hours=6 * k)
+    for src_cand in src_seq:
+        query_latest = latest_fn if latest_fn is not None else _default_ecmwf_latest_fn(src_cand)
+        for r in resol_seq:
             try:
-                plan = plan_ecmwf_lbc_steps(
-                    cand,
-                    tgt_dt,
-                    forecast_hours,
-                    lbc_interval_hours=lbc_interval_hours,
-                    resol=r,
-                    source=source,
-                )
-            except ValueError as exc:
-                errors.append(f"{r} {cand:%Y%m%d_%HZ}: {exc}")
-                continue
-
-            if resol == "auto" and r == "0p1" and plan.lead_offset_hours > float(max_0p1_age_hours):
-                errors.append(
-                    f"0p1 {cand:%Y%m%d_%HZ}: offset {plan.lead_offset_hours:.1f}h > {max_0p1_age_hours:.1f}h limit"
-                )
-                break
-
-            max_step = int(plan.ecmwf_steps[-1])
-            try:
-                latest_end = _to_utc(query_latest(r, max_step)).replace(minute=0, second=0, microsecond=0)
+                latest_c0 = _to_utc(query_latest(r, 0)).replace(minute=0, second=0, microsecond=0)
             except Exception as exc:
-                errors.append(f"{r} latest(step={max_step}) failed: {exc}")
+                errors.append(f"{src_cand}/{r} latest(step=0) failed: {exc}")
                 continue
 
-            if latest_end >= cand:
-                logger.info(
-                    "Resolved ECMWF %s cycle %s for target %s (offset=%.1fh, steps=%s..%s, count=%d)",
-                    r,
-                    cand.strftime("%Y-%m-%d %HZ"),
-                    tgt_dt.strftime("%Y-%m-%d %HZ"),
-                    plan.lead_offset_hours,
-                    plan.ecmwf_steps[0],
-                    plan.ecmwf_steps[-1],
-                    len(plan.ecmwf_steps),
+            cand0 = min(latest_c0, tgt_floor)
+            for k in range(4):
+                cand = cand0 - datetime.timedelta(hours=6 * k)
+                try:
+                    plan = plan_ecmwf_lbc_steps(
+                        cand,
+                        tgt_dt,
+                        forecast_hours,
+                        lbc_interval_hours=lbc_interval_hours,
+                        resol=r,
+                        source=src_cand,
+                    )
+                except ValueError as exc:
+                    errors.append(f"{src_cand}/{r} {cand:%Y%m%d_%HZ}: {exc}")
+                    continue
+
+                if resol == "auto" and r == "0p1" and plan.lead_offset_hours > float(max_0p1_age_hours):
+                    errors.append(
+                        f"{src_cand}/0p1 {cand:%Y%m%d_%HZ}: offset {plan.lead_offset_hours:.1f}h > {max_0p1_age_hours:.1f}h limit"
+                    )
+                    break
+
+                max_step = int(plan.ecmwf_steps[-1])
+                try:
+                    latest_end = _to_utc(query_latest(r, max_step)).replace(minute=0, second=0, microsecond=0)
+                except Exception as exc:
+                    errors.append(f"{src_cand}/{r} latest(step={max_step}) failed: {exc}")
+                    continue
+
+                if latest_end >= cand:
+                    logger.info(
+                        "Resolved ECMWF %s (%s) cycle %s for target %s (offset=%.1fh, steps=%s..%s, count=%d)",
+                        r,
+                        src_cand,
+                        cand.strftime("%Y-%m-%d %HZ"),
+                        tgt_dt.strftime("%Y-%m-%d %HZ"),
+                        plan.lead_offset_hours,
+                        plan.ecmwf_steps[0],
+                        plan.ecmwf_steps[-1],
+                        len(plan.ecmwf_steps),
+                    )
+                    return plan
+                errors.append(
+                    f"{src_cand}/{r} {cand:%Y%m%d_%HZ}: step {max_step}h only published through {latest_end:%Y%m%d_%HZ}"
                 )
-                return plan
-            errors.append(
-                f"{r} {cand:%Y%m%d_%HZ}: step {max_step}h only published through {latest_end:%Y%m%d_%HZ}"
-            )
 
     raise RuntimeError(
         f"Failed to resolve complete ECMWF LBC cycle for {tgt_dt.isoformat()} ({'; '.join(errors)})"
@@ -446,9 +452,11 @@ def prepare_ecmwf_lbc_series(
     *,
     resol: str = "auto",
     lbc_interval_hours: float = 3.0,
-    source: str = "azure",
+    source: str = "auto",
     grib_cache_dir: Optional[Path | str] = None,
     need_ic_grib: bool = False,
+    local_ic_sfc: Optional[Path | str] = None,
+    local_ic_pl: Optional[Path | str] = None,
     rim_width: int = 16,
     plan: Optional[ECMWFLBCPlan] = None,
     latest_fn: Optional[Callable[[str, int], datetime.datetime]] = None,
@@ -479,33 +487,57 @@ def prepare_ecmwf_lbc_series(
     run_time = eff_plan.ecmwf_cycle_utc.hour
 
     lbc_paths: List[Path] = []
-    ic_sfc_grib: Optional[Path] = None
-    ic_pl_grib: Optional[Path] = None
+    ic_sfc_grib: Optional[Path] = Path(local_ic_sfc) if local_ic_sfc is not None else None
+    ic_pl_grib: Optional[Path] = Path(local_ic_pl) if local_ic_pl is not None else None
+    has_local_ic = (
+        ic_sfc_grib is not None
+        and ic_pl_grib is not None
+        and ic_sfc_grib.is_file()
+        and ic_pl_grib.is_file()
+    )
 
     for idx, (step_h, sim_s, v_dt) in enumerate(
         zip(eff_plan.ecmwf_steps, eff_plan.sim_times_sec, eff_plan.valid_times_utc)
     ):
         is_ic_step = need_ic_grib and int(step_h) == int(eff_plan.ic_step)
+        is_local_ic_step = has_local_ic and int(step_h) == int(eff_plan.ic_step)
         expected_wx1 = out_lbc_dir / f"lbc_{child_spec.name}_step_{idx:04d}.wx1"
         if not is_ic_step and _cached_lbc_wx1_matches(expected_wx1, child_spec, v_dt, sim_s):
             logger.info("[%s] Reusing cached LBC %s", child_spec.name, expected_wx1.name)
             lbc_paths.append(expected_wx1)
             continue
 
-        sfc_p, pl_p = dl(
-            step=int(step_h),
-            resol=eff_plan.resol,
-            output_dir=cache_root,
-            sfc_vars=STANDARD_SFC_VARS if is_ic_step else LBC_SFC_VARS,
-            include_soil=bool(is_ic_step),
-            source=eff_plan.source,
-            run_date=run_date,
-            run_time=run_time,
-            skip_existing=True,
-        )
-        if is_ic_step:
-            ic_sfc_grib = Path(sfc_p)
-            ic_pl_grib = Path(pl_p)
+        if is_local_ic_step:
+            assert ic_sfc_grib is not None and ic_pl_grib is not None
+            sfc_p, pl_p = ic_sfc_grib, ic_pl_grib
+            link_sfc = cache_root / f"ecmwf_ifs_{eff_plan.resol}_{cycle_stamp}_sfc_step{int(step_h):03d}.grib2"
+            if not link_sfc.exists():
+                try:
+                    link_sfc.symlink_to(sfc_p.resolve())
+                except OSError:
+                    pass
+            logger.info(
+                "[%s] Reusing local ECMWF step=%d IC files for LBC step %d (%s)",
+                child_spec.name,
+                int(step_h),
+                idx,
+                sfc_p.name,
+            )
+        else:
+            sfc_p, pl_p = dl(
+                step=int(step_h),
+                resol=eff_plan.resol,
+                output_dir=cache_root,
+                sfc_vars=STANDARD_SFC_VARS if is_ic_step else LBC_SFC_VARS,
+                include_soil=bool(is_ic_step),
+                source=eff_plan.source,
+                run_date=run_date,
+                run_time=run_time,
+                skip_existing=True,
+            )
+            if is_ic_step:
+                ic_sfc_grib = Path(sfc_p)
+                ic_pl_grib = Path(pl_p)
 
         if _cached_lbc_wx1_matches(expected_wx1, child_spec, v_dt, sim_s):
             lbc_paths.append(expected_wx1)
@@ -533,6 +565,7 @@ def prepare_ecmwf_lbc_series(
     return {
         "plan": eff_plan,
         "lbc_dir": out_lbc_dir,
+        "grib_cache_dir": str(cache_root),
         "lbc_paths": lbc_paths,
         "ic_sfc_grib": ic_sfc_grib,
         "ic_pl_grib": ic_pl_grib,

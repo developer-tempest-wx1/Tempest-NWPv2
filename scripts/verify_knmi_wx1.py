@@ -34,9 +34,9 @@ def main() -> None:
     parser.add_argument("--api-key", type=str, default=None, help="Optional KNMI Open Data API key override")
     parser.add_argument(
         "--obs-source",
-        choices=["auto", "10min", "hourly-validated"],
+        choices=["auto", "10min", "hourly", "hourly-validated"],
         default="auto",
-        help="KNMI obs dataset: auto (hourly-validated when >=24h old/missing 10min), 10min, or hourly-validated",
+        help="KNMI obs dataset: auto (hourly-validated/hourly when >=24h old/missing 10min), 10min, hourly, or hourly-validated",
     )
     parser.add_argument("--max-lead-hours", type=float, default=None, help="Optional max forecast lead hour to verify")
     parser.add_argument(
@@ -115,6 +115,8 @@ def main() -> None:
     sources_used = summary.get("obs_sources_used") or []
     if sources_used == ["hourly-validated"]:
         obs_hdr = "KNMI hourly-validated"
+    elif sources_used == ["hourly"]:
+        obs_hdr = "KNMI hourly"
     elif sources_used == ["10min"] or not sources_used:
         obs_hdr = "KNMI 10-min"
     else:
