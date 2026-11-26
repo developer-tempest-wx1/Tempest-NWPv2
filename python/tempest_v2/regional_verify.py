@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
+import wx1
 import xarray as xr
 
 from tempest_v2.knmi_verify import (
