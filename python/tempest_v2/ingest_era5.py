@@ -606,7 +606,12 @@ def era5_wx1_to_domain_state(
         if "skt" in sb
         else t2m_h
     )
-    surf["t_skin"] = np.clip(skt_h, 210.0, 330.0).astype(np.float32)
+    has_src_land = "lsm" in sb and np.any(sb["lsm"] >= 0.5)
+    skt_land_h = (
+        _regrid_latlon_field(np.where(sb["lsm"] >= 0.5, sb["skt"], np.nan), lats, lons, spec, fill_nan_value=t2m_mean)
+        if ("skt" in sb and has_src_land and sb["lsm"].shape == sb["skt"].shape)
+        else skt_h
+    )
 
     water_fb = max(t2m_mean, 278.0)
     if "sst" in sb and np.any(np.isfinite(sb["sst"])):
@@ -622,12 +627,18 @@ def era5_wx1_to_domain_state(
     if surface_static is not None and "lsm" in surface_static:
         lsm_child = np.asarray(surface_static["lsm"], dtype=np.float64)
         is_ocean = (lsm_child < 0.5) & (np.asarray(surface_static.get("lake_mask", 0.0)) < 0.5)
-        surf["t_skin"] = np.where(is_ocean, surf["sst_bulk"], surf["t_skin"]).astype(np.float32)
     elif "lsm" in sb:
         lsm_child = _regrid_latlon_field(sb["lsm"], lats, lons, spec, fill_nan_value=0.5)
+        is_ocean = lsm_child < 0.5
     else:
         lsm_child = np.ones((spec.ny, spec.nx), dtype=np.float64)
+        is_ocean = np.zeros((spec.ny, spec.nx), dtype=bool)
     is_land = lsm_child >= 0.5
+    surf["t_skin"] = np.where(
+        is_ocean,
+        surf["sst_bulk"],
+        np.where(is_land, np.clip(skt_land_h, 210.0, 330.0), np.clip(skt_h, 210.0, 330.0)),
+    ).astype(np.float32)
 
     if "siconc" in sb:
         sic_raw = np.where(np.isfinite(sb["siconc"]), sb["siconc"], 0.0)
@@ -645,12 +656,14 @@ def era5_wx1_to_domain_state(
         mk = f"swvl{m + 1}"
         if tk in sb:
             arr_t = np.where((sb[tk] < 150.0) | (sb[tk] > 360.0), np.nan, sb[tk])
+            if has_src_land and sb["lsm"].shape == arr_t.shape:
+                arr_t = np.where(sb["lsm"] >= 0.5, arr_t, np.nan)
             surf["soil_t"][m] = np.clip(_regrid_latlon_field(arr_t, lats, lons, spec, fill_nan_value=t2m_mean), 210.0, 340.0).astype(np.float32)
         else:
             surf["soil_t"][m] = surf["t_skin"]
         if mk in sb:
             arr_m = np.where((sb[mk] < 0.0) | (sb[mk] > 0.9), np.nan, sb[mk])
-            if "lsm" in sb and sb["lsm"].shape == arr_m.shape and np.any(sb["lsm"] >= 0.5):
+            if has_src_land and sb["lsm"].shape == arr_m.shape:
                 arr_m = np.where(sb["lsm"] >= 0.5, arr_m, np.nan)
             raw_swvl[m] = np.clip(_regrid_latlon_field(arr_m, lats, lons, spec, fill_nan_value=0.28), 0.01, 0.85)
             has_swvl[m] = True

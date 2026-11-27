@@ -416,3 +416,49 @@ def test_expanded_regimes_season_filter_and_benchmark_scorecard(tmp_path: Path) 
     assert set(sc["by_season"].keys()) == {"winter", "summer"}
 
 
+def test_era5_coastal_soil_t_and_tskin_no_warm_sea_bleed(tmp_path: Path) -> None:
+    """Verify ocean masking prevents warm SST (~285 K) from leaking into coastal soil_t and land t_skin."""
+    t0 = datetime.datetime(2024, 1, 15, 0, 0, tzinfo=datetime.timezone.utc)
+    ds_syn = _build_synthetic_arco_era5_ds([t0])
+    # Set strong land/sea contrast right across lon=3.0E coast (land=1 in lon>=3, sea=0 in lon<3)
+    lsm = ds_syn["land_sea_mask"].values[0]
+    ds_syn["skin_temperature"].values[0] = np.where(lsm >= 0.5, 271.0, 285.0).astype(np.float32)
+    ds_syn["sea_surface_temperature"].values[0] = np.where(lsm >= 0.5, np.nan, 285.0).astype(np.float32)
+    ds_syn["soil_temperature_level_1"].values[0] = np.where(lsm >= 0.5, 273.0, 285.0).astype(np.float32)
+
+    # Place small child domain straddling the synthetic coastline at lat~52N, lon~3E
+    base = get_domain_spec("lam_bnl_ns_de_2p5km", nz=16)
+    j0 = int(np.argmin(np.abs(base.lat2d[:, base.nx // 2] - 52.0))) - 12
+    i0 = int(np.argmin(np.abs(base.lon2d[base.ny // 2, :] - 3.0))) - 12
+    sy, sx = slice(j0, j0 + 24), slice(i0, i0 + 24)
+    spec = replace(
+        base,
+        ny=24,
+        nx=24,
+        x_m=base.x_m[sx].copy(),
+        y_m=base.y_m[sy].copy(),
+        lat2d=base.lat2d[sy, sx].copy(),
+        lon2d=base.lon2d[sy, sx].copy(),
+        map_factor=base.map_factor[sy, sx].copy(),
+        coriolis_f=base.coriolis_f[sy, sx].copy(),
+    )
+    hs_m = np.zeros((spec.ny, spec.nx), dtype=np.float64)
+    is_land = (spec.lat2d >= 50.0) & (spec.lat2d <= 53.5) & (spec.lon2d >= 3.0) & (spec.lon2d <= 8.0)
+    is_sea = ~is_land
+    assert np.any(is_land) and np.any(is_sea)
+    sstatic = {"lsm": is_land.astype(np.float32), "lake_mask": np.zeros((spec.ny, spec.nx), dtype=np.float32)}
+
+    wx1_p = fetch_era5_snapshot_wx1(t0, spec, tmp_path / "coast_cache", era5_ds=ds_syn)
+    _st, surf, _dt = era5_wx1_to_domain_state(wx1_p, spec, hs_m, surface_static=sstatic)
+
+    # Zero warm-sea bleed: every coastal land cell stays near 273 K (soil_t[0]) and 271 K (t_skin)
+    assert float(surf["soil_t"][0][is_land].max()) < 273.8, (
+        f"Warm sea bled into coastal soil_t[0]: max={surf['soil_t'][0][is_land].max():.2f} K"
+    )
+    assert float(surf["t_skin"][is_land].max()) < 272.0, (
+        f"Warm sea bled into coastal land t_skin: max={surf['t_skin'][is_land].max():.2f} K"
+    )
+    assert float(surf["t_skin"][is_sea].min()) > 284.0
+
+
+

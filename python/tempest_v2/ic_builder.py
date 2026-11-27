@@ -894,6 +894,7 @@ def ecmwf_grib_to_domain_state(
             u10_grid_h, v10_grid_h = u10_geo_h, v10_geo_h
     skt_key = next((k for k in ("skt", "t") if k in sfc_vars), None)
     skt_h = _get_sfc((skt_key,), float(np.mean(t2m_h))) if skt_key is not None else np.full((spec.ny, spec.nx), float(np.mean(t2m_h)), dtype=np.float64)
+    skt_land_h = skt_h
     if skt_key is not None and "lsm" in sfc_vars:
         skt_da, skt_la, skt_lo = sfc_vars[skt_key]
         lsm_da, _, _ = sfc_vars["lsm"]
@@ -907,6 +908,9 @@ def ecmwf_grib_to_domain_state(
             skt_water_raw = np.where(lsm_raw < 0.5, skt_raw, np.nan)
             water_fallback = max(float(np.mean(t2m_h)), 278.0)
             sst_water_h = _regrid_latlon_field(skt_water_raw, skt_la, skt_lo, spec, fill_nan_value=water_fallback)
+            if np.any(lsm_raw >= 0.5):
+                skt_land_raw = np.where(lsm_raw >= 0.5, skt_raw, np.nan)
+                skt_land_h = _regrid_latlon_field(skt_land_raw, skt_la, skt_lo, spec, fill_nan_value=float(np.mean(t2m_h)))
         else:
             sst_water_h = skt_h
     else:
@@ -953,8 +957,14 @@ def ecmwf_grib_to_domain_state(
     surf["snow_swe"] = sd_h.astype(np.float32)
     surf["sst_bulk"] = np.clip(sst_water_h, 271.15, 310.0).astype(np.float32)
     if surface_static is not None and "lsm" in surface_static:
-        is_ocean = (np.asarray(surface_static["lsm"]) < 0.5) & (np.asarray(surface_static.get("lake_mask", 0.0)) < 0.5)
-        surf["t_skin"] = np.where(is_ocean, surf["sst_bulk"], surf["t_skin"]).astype(np.float32)
+        lsm_child_ic = np.asarray(surface_static["lsm"])
+        is_land_ic = lsm_child_ic >= 0.5
+        is_ocean = (lsm_child_ic < 0.5) & (np.asarray(surface_static.get("lake_mask", 0.0)) < 0.5)
+        surf["t_skin"] = np.where(
+            is_ocean,
+            surf["sst_bulk"],
+            np.where(is_land_ic, np.clip(skt_land_h, 210.0, 330.0), surf["t_skin"]),
+        ).astype(np.float32)
     surf["lake_tbot"] = np.clip(skt_h - 1.5, 273.15, 305.0).astype(np.float32)
 
     sol_vars = (
@@ -962,6 +972,13 @@ def ecmwf_grib_to_domain_state(
         if (soil_grib is not None and Path(soil_grib).is_file())
         else sfc_vars
     )
+    lsm_sol: Optional[np.ndarray] = None
+    if "lsm" in sfc_vars:
+        lsm_sol_raw = np.asarray(sfc_vars["lsm"][0].values, dtype=np.float64)
+        while lsm_sol_raw.ndim > 2:
+            lsm_sol_raw = lsm_sol_raw[0]
+        if np.any(lsm_sol_raw >= 0.5):
+            lsm_sol = lsm_sol_raw
     sot_key = next((k for k in ("sot", "stl1", "st") if k in sol_vars), None)
     vsw_key = next((k for k in ("vsw", "swvl1", "swvl") if k in sol_vars), None)
     if sot_key is not None:
@@ -972,6 +989,8 @@ def ecmwf_grib_to_domain_state(
         if arr.ndim == 2:
             arr = np.broadcast_to(arr[None, :, :], (4, arr.shape[0], arr.shape[1]))
         arr = np.where((arr < 150.0) | (arr > 360.0), np.nan, arr)
+        if lsm_sol is not None and lsm_sol.shape == arr.shape[1:]:
+            arr = np.where(lsm_sol[None, :, :] >= 0.5, arr, np.nan)
         surf["soil_t"] = np.clip(_regrid_latlon_field(arr[:4], la, lo, spec, fill_nan_value=float(np.mean(t2m_h))), 210.0, 340.0).astype(np.float32)
     else:
         for layer in range(4):
@@ -984,12 +1003,8 @@ def ecmwf_grib_to_domain_state(
         if arr.ndim == 2:
             arr = np.broadcast_to(arr[None, :, :], (4, arr.shape[0], arr.shape[1]))
         arr = np.where((arr < 0.0) | (arr > 0.9), np.nan, arr)
-        if "lsm" in sfc_vars:
-            lsm_sol = np.asarray(sfc_vars["lsm"][0].values, dtype=np.float64)
-            while lsm_sol.ndim > 2:
-                lsm_sol = lsm_sol[0]
-            if lsm_sol.shape == arr.shape[1:] and np.any(lsm_sol >= 0.5):
-                arr = np.where(lsm_sol[None, :, :] >= 0.5, arr, np.nan)
+        if lsm_sol is not None and lsm_sol.shape == arr.shape[1:]:
+            arr = np.where(lsm_sol[None, :, :] >= 0.5, arr, np.nan)
         raw_sm = np.clip(_regrid_latlon_field(arr[:4], la, lo, spec, fill_nan_value=0.28), 0.01, 0.85)
         if surface_static is not None and "soil_type" in surface_static:
             slt_key = next((k for k in ("slt", "soil_type") if k in sfc_vars), None)
