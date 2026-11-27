@@ -440,6 +440,7 @@ def compute_synoptic_convective_2d(
     n_ref_hz: float = 0.01,
     prev_precip_total: Optional[np.ndarray] = None,
     interval_s: float = 0.0,
+    lsm: Optional[np.ndarray] = None,
 ) -> Dict[str, np.ndarray]:
     """Compute classical 2D synoptic, thermodynamic, cloud, severe-convective & visibility diagnostics."""
     if spec.nz * spec.ny * spec.nx > 12_000_000 and spec.ny > 96:
@@ -452,6 +453,7 @@ def compute_synoptic_convective_2d(
                 for k, v in surf_state.items()
             }
             sub_prev = prev_precip_total[j0:j1, :] if prev_precip_total is not None else None
+            sub_lsm = np.asarray(lsm)[j0:j1, :] if lsm is not None else None
             sub = compute_synoptic_convective_2d(
                 _slice_spec_y(spec, j0, j1),
                 hs_m[j0:j1, :],
@@ -462,6 +464,7 @@ def compute_synoptic_convective_2d(
                 n_ref_hz=n_ref_hz,
                 prev_precip_total=sub_prev,
                 interval_s=interval_s,
+                lsm=sub_lsm,
             )
             if out_full is None:
                 out_full = {k: np.empty((spec.ny, spec.nx), dtype=np.float32) for k in sub}
@@ -520,7 +523,12 @@ def compute_synoptic_convective_2d(
         np.power(np.maximum(rh_c, 1.0e-4), 0.25) * (1.0 - np.exp(-100.0 * q_cond / xr_denom)),
         0.0,
     )
-    uc = np.where(p_3d >= 80_000.0, 0.92, 0.88)
+    if lsm is not None:
+        is_land = np.asarray(lsm, dtype=np.float64)[None, :, :] >= 0.5
+        uc_low = np.where(is_land, 0.90, 0.84)
+    else:
+        uc_low = 0.90
+    uc = np.where(p_3d >= 80_000.0, uc_low, 0.86)
     cf_rh = np.where(
         (agl >= 250.0) & (p_3d >= 15_000.0) & (rh_mix > uc),
         1.0 - np.sqrt(np.maximum(0.0, (1.0 - rh_mix) / np.maximum(1.0 - uc, 1e-4))),

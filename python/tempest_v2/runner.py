@@ -424,6 +424,7 @@ def write_forecast_wx1(
             n_ref_hz=n_ref_hz,
             prev_precip_total=prev_precip_total,
             interval_s=interval_s,
+            lsm=surface_static.get("lsm") if surface_static is not None else None,
         )
         syn_units = {
             "td2m": "K",

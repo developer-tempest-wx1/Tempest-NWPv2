@@ -253,7 +253,7 @@ def test_subgrid_rh_cloud_radiative_impact_and_threshold_continuity() -> None:
     sw_96, lw_96 = float(sf_96["sw_down"].mean()), float(sf_96["lw_down"].mean())
     sw_inv, lw_inv = float(sf_inv["sw_down"].mean()), float(sf_inv["lw_down"].mean())
 
-    # Below aloft uc=0.92, RH=0.85 stays clear-sky (only smooth H2O gas absorption difference)
+    # Below aloft uc=0.90 over land, RH=0.85 stays clear-sky (only smooth H2O gas absorption difference)
     assert abs(sw_50 - sw_85) < 30.0
     assert abs(lw_85 - lw_50) < 15.0
 
@@ -264,6 +264,28 @@ def test_subgrid_rh_cloud_radiative_impact_and_threshold_continuity() -> None:
     # At RH=0.96 aloft (>= 250 m), subgrid cloud attenuates SW and warms LW
     assert sw_96 < 0.90 * sw_50, f"Expected >=10% subgrid cloud SW attenuation at RH=0.96: sw_50={sw_50:.1f}, sw_96={sw_96:.1f}"
     assert lw_96 > lw_50 + 12.0, f"Expected >+12 W/m^2 subgrid cloud LW warming at RH=0.96: lw_50={lw_50:.1f}, lw_96={lw_96:.1f}"
+
+    # Marine BL (lsm=0.0, RH=0.88, 500..1300 m) activates shallow marine Cu/Sc (uc_sea=0.84) while land (uc_land=0.90) stays clear
+    marine_bl = (z_s >= 500.0) & (z_s <= 1300.0)
+    qv_mar = np.where(marine_bl, 0.88 * qs_w, 0.25 * qs_w)
+    _, sf_mar_land = _eval_single_step_rad(
+        spec, julian_day=150.0, utc_seconds=12.0 * 3600.0, lsm=1.0, t_sfc_k=283.0, qv_profile=qv_mar, enable_microphysics=1
+    )
+    _, sf_mar_sea = _eval_single_step_rad(
+        spec, julian_day=150.0, utc_seconds=12.0 * 3600.0, lsm=0.0, t_sfc_k=283.0, qv_profile=qv_mar, enable_microphysics=1
+    )
+    _, sf_clr_sea = _eval_single_step_rad(
+        spec, julian_day=150.0, utc_seconds=12.0 * 3600.0, lsm=0.0, t_sfc_k=283.0, qv_profile=0.25 * qs_w, enable_microphysics=1
+    )
+    assert float(sf_mar_sea["sw_down"].mean()) < float(sf_mar_land["sw_down"].mean()) - 15.0, (
+        f"Expected marine subgrid Cu/Sc SW attenuation vs clear land at RH=0.88: sea={sf_mar_sea['sw_down'].mean():.1f}, land={sf_mar_land['sw_down'].mean():.1f}"
+    )
+    assert float(sf_mar_sea["lw_down"].mean()) > float(sf_mar_land["lw_down"].mean()) + 5.0, (
+        f"Expected marine subgrid Cu/Sc LW warming vs clear land at RH=0.88: sea={sf_mar_sea['lw_down'].mean():.1f}, land={sf_mar_land['lw_down'].mean():.1f}"
+    )
+    assert float(sf_mar_sea["lw_down"].mean()) > float(sf_clr_sea["lw_down"].mean()) + 15.0, (
+        f"Expected marine subgrid Cu/Sc LW warming vs dry sea at RH=0.88: sea={sf_mar_sea['lw_down'].mean():.1f}, clr_sea={sf_clr_sea['lw_down'].mean():.1f}"
+    )
 
 
 def test_tripleclouds_resolved_cloud_and_closed_column_conservation() -> None:
@@ -360,7 +382,7 @@ def test_diagnostics_subgrid_mixed_phase_cloud_cover_and_exp_ran_overlap() -> No
     ref = VerticalGrid.reference_state(z_s, theta_sfc_k=276.0, p_sfc_pa=101_325.0, brunt_vaisala_hz=0.01)
     shape3 = (spec.nz, spec.ny, spec.nx)
 
-    def _run_diag(qv_1col: np.ndarray, qc_1col: np.ndarray | None = None) -> Dict[str, np.ndarray]:
+    def _run_diag(qv_1col: np.ndarray, qc_1col: np.ndarray | None = None, lsm: np.ndarray | None = None) -> Dict[str, np.ndarray]:
         qc_arr = np.broadcast_to(qc_1col, shape3).astype(np.float32).copy() if qc_1col is not None else np.zeros(shape3, dtype=np.float32)
         st = {
             "u": np.zeros((spec.nz, spec.ny, spec.nx + 1), dtype=np.float32),
@@ -386,7 +408,7 @@ def test_diagnostics_subgrid_mixed_phase_cloud_cover_and_exp_ran_overlap() -> No
             "graupel_acc": np.zeros((spec.ny, spec.nx), dtype=np.float32),
         }
         return compute_synoptic_convective_2d(
-            spec, hs, st, surf, theta_sfc_ref=288.15, p_sfc_ref=101_325.0, n_ref_hz=0.01
+            spec, hs, st, surf, theta_sfc_ref=288.15, p_sfc_ref=101_325.0, n_ref_hz=0.01, lsm=lsm
         )
 
     t_col = ref["t_bar"]
@@ -426,10 +448,21 @@ def test_diagnostics_subgrid_mixed_phase_cloud_cover_and_exp_ran_overlap() -> No
     mid_mask = (p_col >= 50_000.0) & (p_col <= 75_000.0)
     qv_mid = np.where(mid_mask, 0.94 * qs_mix, 0.25 * qs_mix)
     syn_mid = _run_diag(qv_mid)
-    cf_mid_layers = np.where(mid_mask, 1.0 - np.sqrt(np.maximum(0.0, (1.0 - 0.94) / (1.0 - 0.88))), 0.0)
+    cf_mid_layers = np.where(mid_mask, 1.0 - np.sqrt(np.maximum(0.0, (1.0 - 0.94) / (1.0 - 0.86))), 0.0)
     cf_max = float(np.max(cf_mid_layers))
     cf_rand = float(1.0 - np.prod(1.0 - cf_mid_layers, axis=0).mean())
     tcc_mid = float(syn_mid["tcc"].mean())
     assert cf_max <= tcc_mid + 1e-5
     assert tcc_mid <= cf_rand + 1e-5
+
+    # 5. Marine BL (lsm=0, RH=0.88..0.89, z=500..1300 m) activates marine Cu/Sc while land (lsm=1) stays clear
+    mar_mask = (z_s >= 500.0) & (z_s <= 1300.0)
+    qv_mar_88 = np.where(mar_mask, 0.88 * qs_mix, 0.25 * qs_mix)
+    qv_mar_89 = np.where(mar_mask, 0.89 * qs_mix, 0.25 * qs_mix)
+    syn_mar_sea88 = _run_diag(qv_mar_88, lsm=np.zeros((spec.ny, spec.nx), dtype=np.float32))
+    syn_mar_sea89 = _run_diag(qv_mar_89, lsm=np.zeros((spec.ny, spec.nx), dtype=np.float32))
+    syn_mar_land = _run_diag(qv_mar_89, lsm=np.ones((spec.ny, spec.nx), dtype=np.float32))
+    assert float(syn_mar_sea88["tcc"].mean()) > 0.15, f"Expected marine BL TCC > 0.15 at RH=0.88, got {syn_mar_sea88['tcc'].mean():.3f}"
+    assert float(syn_mar_sea89["tcc"].mean()) > 0.20, f"Expected marine BL TCC > 0.20 at RH=0.89, got {syn_mar_sea89['tcc'].mean():.3f}"
+    assert float(syn_mar_land["tcc"].max()) == 0.0, f"Expected land BL clear at RH=0.89, got {syn_mar_land['tcc'].max():.3f}"
     _ = dz

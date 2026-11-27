@@ -151,7 +151,7 @@ def test_gpu_canopy_dew_reservoir_accumulates_and_reevaporates() -> None:
 
 
 def test_gpu_fog_vegetative_deposition_drains_k0_qc() -> None:
-    """Verify lowest-level fog droplet deposition drains k=0 qc faster over land than sea and conserves water mass."""
+    """Verify pure turbulent fog canopy impaction drains breezy vegetated fog faster than sea and calm fog."""
     _require_cuda()
     vgrid = VerticalGrid(nz=65, z_top_m=22_000.0, stretch_power=2.0)
     ny, nx = 2, 4
@@ -160,6 +160,84 @@ def test_gpu_fog_vegetative_deposition_drains_k0_qc() -> None:
     z_w, _, _ = vgrid.heights_3d(hs)
     dz = np.diff(z_w, axis=0)
 
+    def _run_fog_col(lsm_val: float, ustar_val: float, z0_val: float) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], np.ndarray]:
+        solver = NonHydrostaticGPUSolver(
+            vgrid,
+            dx_m=2500.0,
+            dy_m=2500.0,
+            hs_m=hs,
+            has_moist=True,
+            has_physics=True,
+            theta_sfc_k=276.0,
+            p_sfc_pa=102_000.0,
+            n_ref_s=0.011,
+        )
+        try:
+            sstatic = solver.default_surface_static(
+                lat_deg=52.1, lon_deg=5.2, lsm=lsm_val, z0m_base=z0_val
+            )
+            solver.set_surface_static(sstatic)
+            solver.set_physics_config(
+                enable_microphysics=1,
+                enable_pbl=0,
+                enable_radiation=0,
+                enable_surface=0,
+                cy46_physics=1,
+            )
+            ref = VerticalGrid.reference_state(z_s, theta_sfc_k=276.0, p_sfc_pa=102_000.0, brunt_vaisala_hz=0.011)
+            st = solver.empty_state()
+            st["qv"][:] = _qsat_water(ref["t_bar"], ref["p_bar"])
+            st["qc"][0, :, :] = 1.5e-4
+            solver.upload_state(st)
+
+            sf = solver.empty_surface_state()
+            sf["ustar"].fill(ustar_val)
+            solver.upload_surface(sf)
+
+            col_w0 = np.sum(ref["rho_bar"] * (st["qv"] + st["qc"]) * dz, axis=0)
+            solver.step_physics(dt_s=60.0, n_steps=6)
+            st_end = solver.download_state()
+            sf_end = solver.download_surface()
+            col_w1 = (
+                np.sum(
+                    ref["rho_bar"]
+                    * (st_end["qv"] + st_end["qc"] + st_end["qr"] + st_end["qi"] + st_end["qs"] + st_end["qg"])
+                    * dz,
+                    axis=0,
+                )
+                + sf_end["rain_acc"]
+                + sf_end["snow_acc"]
+                + sf_end["graupel_acc"]
+            )
+            assert float(np.max(np.abs(col_w1 - col_w0))) < 5.0e-3
+            return st_end, sf_end, col_w0
+        finally:
+            solver.close()
+
+    # 1. Breezy vegetated land (u*=0.20, z0m=0.50) vs open sea (u*=0.20, lsm=0.0)
+    st_land, sf_land, _ = _run_fog_col(1.0, 0.20, 0.50)
+    st_sea, sf_sea, _ = _run_fog_col(0.0, 0.20, 1.0e-4)
+    qc0_land = float(st_land["qc"][0].mean())
+    qc0_sea = float(st_sea["qc"][0].mean())
+    rain_land = float(sf_land["rain_acc"].mean())
+    rain_sea = float(sf_sea["rain_acc"].mean())
+    assert qc0_land < qc0_sea * 0.85, f"Expected land impaction qc0 ({qc0_land:.3e}) < 0.85 * sea ({qc0_sea:.3e})"
+    assert rain_land > rain_sea * 1.15, f"Expected land fog deposition ({rain_land:.6f}) > 1.15 * sea ({rain_sea:.6f})"
+
+    # 2. Calm radiation fog (u*=0.04, z0m=0.15) retains strictly more qc[0] than breezy forested fog (u*=0.25, z0m=0.70)
+    st_calm, _, _ = _run_fog_col(1.0, 0.04, 0.15)
+    st_forest, _, _ = _run_fog_col(1.0, 0.25, 0.70)
+    qc0_calm = float(st_calm["qc"][0].mean())
+    qc0_forest = float(st_forest["qc"][0].mean())
+    assert qc0_calm > qc0_forest * 1.25, f"Expected calm radiation fog qc0 ({qc0_calm:.3e}) > 1.25 * breezy forest ({qc0_forest:.3e})"
+
+
+def test_gpu_ecmwf_table82_forest_skin_conductivity_reduces_nocturnal_plunge() -> None:
+    """Verify ECMWF Table 8.2 forest skin conductivity (lambda_s=15) reduces nocturnal Tskin cooling vs low grass."""
+    _require_cuda()
+    vgrid = VerticalGrid(nz=48, z_top_m=20_000.0, stretch_power=1.5)
+    ny, nx = 2, 4
+    hs = np.zeros((ny, nx), dtype=np.float64)
     solver = NonHydrostaticGPUSolver(
         vgrid,
         dx_m=2500.0,
@@ -167,59 +245,56 @@ def test_gpu_fog_vegetative_deposition_drains_k0_qc() -> None:
         hs_m=hs,
         has_moist=True,
         has_physics=True,
-        theta_sfc_k=276.0,
+        theta_sfc_k=274.0,
         p_sfc_pa=102_000.0,
         n_ref_s=0.011,
     )
     try:
-        lsm_arr = np.zeros((ny, nx), dtype=np.float32)
-        lsm_arr[:, :2] = 1.0  # Left half land, right half sea
-        z0_arr = np.where(lsm_arr >= 0.5, 0.35, 1.0e-4).astype(np.float32)
-        sstatic = solver.default_surface_static(lat_deg=52.1, lon_deg=5.2, lsm=lsm_arr, z0m_base=z0_arr)
-        solver.set_surface_static(sstatic)
         solver.set_physics_config(
-            enable_microphysics=1,
-            enable_pbl=0,
-            enable_radiation=0,
-            enable_surface=0,
+            enable_microphysics=0,
+            enable_pbl=1,
+            enable_radiation=1,
+            enable_surface=1,
+            rad_interval_s=300.0,
+            julian_day=327.0,
+            utc_seconds=0.0,
             cy46_physics=1,
         )
-        ref = VerticalGrid.reference_state(z_s, theta_sfc_k=276.0, p_sfc_pa=102_000.0, brunt_vaisala_hz=0.011)
+        # Left half: high vegetation / forest (z0m=0.75 m -> f_high~0.92, lambda_s~14.6)
+        # Right half: short grass / low veg (z0m=0.10 m -> f_high=0, lambda_s~11.0)
+        z0m_arr = np.full((ny, nx), 0.10, dtype=np.float32)
+        z0m_arr[:, :2] = 0.75
+        sstatic = solver.default_surface_static(
+            lat_deg=50.5, lon_deg=5.2, lsm=1.0, soil_type=9.0, albedo_base=0.18, z0m_base=z0m_arr, veg_frac=0.80
+        )
+        solver.set_surface_static(sstatic)
+
         st = solver.empty_state()
-        st["qv"][:] = _qsat_water(ref["t_bar"], ref["p_bar"])
-        st["qc"][0, :, :] = 1.5e-4
+        st["u"][:] = 2.0
+        st["qv"][:] = 0.0032
         solver.upload_state(st)
 
         sf = solver.empty_surface_state()
-        sf["ustar"].fill(0.15)
+        sf["t_skin"].fill(273.0)
+        sf["soil_t"][:].fill(275.0)
+        sf["soil_m"][:].fill(0.30)
         solver.upload_surface(sf)
 
-        col_w0 = np.sum(ref["rho_bar"] * (st["qv"] + st["qc"]) * dz, axis=0)
         solver.step_physics(dt_s=60.0, n_steps=20)
-        st_end = solver.download_state()
         sf_end = solver.download_surface()
 
-        qc0_land = float(st_end["qc"][0, :, :2].mean())
-        qc0_sea = float(st_end["qc"][0, :, 2:].mean())
-        rain_land = float(sf_end["rain_acc"][:, :2].mean())
-        rain_sea = float(sf_end["rain_acc"][:, 2:].mean())
-        assert qc0_land < qc0_sea * 0.75, f"Expected land deposition qc0 ({qc0_land:.3e}) < 0.75 * sea ({qc0_sea:.3e})"
-        assert rain_land > rain_sea * 1.15 and rain_land > rain_sea + 1.0e-4, (
-            f"Expected land fog deposition ({rain_land:.6f}) > 1.15 * sea ({rain_sea:.6f})"
-        )
+        tsk_forest = float(sf_end["t_skin"][:, :2].mean())
+        tsk_grass = float(sf_end["t_skin"][:, 2:].mean())
+        ts0_forest = float(sf_end["soil_t"][0, :, :2].mean())
+        ts0_grass = float(sf_end["soil_t"][0, :, 2:].mean())
+        shf_all = float(sf_end["shf"].mean())
 
-        col_w1 = (
-            np.sum(
-                ref["rho_bar"]
-                * (st_end["qv"] + st_end["qc"] + st_end["qr"] + st_end["qi"] + st_end["qs"] + st_end["qg"])
-                * dz,
-                axis=0,
-            )
-            + sf_end["rain_acc"]
-            + sf_end["snow_acc"]
-            + sf_end["graupel_acc"]
+        assert tsk_forest < ts0_forest, f"Forest Tsk ({tsk_forest:.2f}) should cool below soil_t[0] ({ts0_forest:.2f})"
+        assert tsk_grass < ts0_grass, f"Grass Tsk ({tsk_grass:.2f}) should cool below soil_t[0] ({ts0_grass:.2f})"
+        assert shf_all < -2.0, f"Expected nocturnal cooling SHF < -2 W/m^2, got {shf_all:.2f}"
+        assert tsk_forest > tsk_grass + 0.3, (
+            f"Expected ECMWF Table 8.2 forest coupling Tsk_forest ({tsk_forest:.2f}) > Tsk_grass ({tsk_grass:.2f}) + 0.3 K"
         )
-        assert float(np.max(np.abs(col_w1 - col_w0))) < 5.0e-3
     finally:
         solver.close()
 
