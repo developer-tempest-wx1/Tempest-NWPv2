@@ -503,7 +503,8 @@ def compute_synoptic_convective_2d(
     iwp = np.sum(rho * (qi + qs + qg) * dz_s, axis=0)
     gwp = np.sum(rho * qg * dz_s, axis=0)
 
-    # Tiered & total cloud cover: Sundqvist (1989) mixed-phase subgrid RH + resolved condensate + ecRad Exp-Ran overlap
+    # Tiered & total cloud cover: scale-aware 2.5 km Xu & Randall (1996) + subgrid RH aloft (>= 250 m AGL) + ecRad Exp-Ran
+    agl = z_s - hs_m[None, :, :]
     f_liq = np.clip((t_3d - 250.16) / 23.0, 0.0, 1.0) ** 2
     es_mix = np.minimum(
         f_liq * _es_water_pa(t_3d) + (1.0 - f_liq) * _es_ice_pa(t_3d),
@@ -511,14 +512,21 @@ def compute_synoptic_convective_2d(
     )
     qs_mix = np.clip((_EPS_MW * es_mix) / np.maximum(p_3d - (1.0 - _EPS_MW) * es_mix, 100.0), 1e-7, 0.1)
     rh_mix = np.clip(qv / qs_mix, 0.0, 1.0)
-    uc = np.where(p_3d >= 80_000.0, 0.80, 0.75)
+    q_cond = np.maximum(0.0, qc + qi + 0.10 * qs)
+    rh_c = np.minimum(rh_mix, 0.9999)
+    xr_denom = np.power(np.maximum((1.0 - rh_c) * qs_mix, 1.0e-7), 0.49)
+    cf_xr = np.where(
+        q_cond > 1.0e-9,
+        np.power(np.maximum(rh_c, 1.0e-4), 0.25) * (1.0 - np.exp(-100.0 * q_cond / xr_denom)),
+        0.0,
+    )
+    uc = np.where(p_3d >= 80_000.0, 0.92, 0.88)
     cf_rh = np.where(
-        (p_3d >= 15_000.0) & (rh_mix > uc),
+        (agl >= 250.0) & (p_3d >= 15_000.0) & (rh_mix > uc),
         1.0 - np.sqrt(np.maximum(0.0, (1.0 - rh_mix) / np.maximum(1.0 - uc, 1e-4))),
         0.0,
     )
-    cf_res = 1.0 - np.exp(-32.0 * rho * np.maximum(0.0, qc + qi + 0.10 * qs) * dz_s)
-    cld_3d = np.clip(np.maximum(cf_rh, cf_res), 0.0, 1.0)
+    cld_3d = np.clip(np.maximum(cf_xr, cf_rh), 0.0, 1.0)
     cld_3d = np.where(cld_3d < 1e-3, 0.0, cld_3d)
     low_m = p_3d >= 80_000.0
     mid_m = (p_3d < 80_000.0) & (p_3d >= 45_000.0)
@@ -544,7 +552,6 @@ def compute_synoptic_convective_2d(
         for k in range(spec.nz):
             u_3d[k], v_3d[k] = spec.projection.grid_to_geo_wind(u_3d[k], v_3d[k], spec.lon2d)
 
-    agl = z_s - hs_m[None, :, :]
     jj, ii = np.meshgrid(np.arange(spec.ny), np.arange(spec.nx), indexing="ij")
 
     def _interp_agl(target_m: float, arr: np.ndarray) -> np.ndarray:
@@ -663,14 +670,15 @@ def compute_synoptic_convective_2d(
     beta_g = 1.12 * np.power(gwc_g_m3, 0.75)
     # Clark et al. (2008) continental European Kohler hygroscopic aerosol swelling (beta_dry=0.045 km^-1, exp=-2/3; haze alone stays > 2.6 km)
     beta_haze = 0.045 * np.power(1.0 - np.minimum(rh_frac, 0.992), -2.0 / 3.0)
-    # Shallow 2m radiation / fog-top-capped subgrid fog below k=0 when calm (<3.0 m/s), capped/inverted, and >= 96.5% RH
+    # Shallow 2m radiation / fog-top-capped subgrid fog below k=0 when calm (<2.4 m/s), genuinely inverted, and >= 97.8% RH
     inv_sfc = np.clip(t_3d[0] - t2m, 0.0, 5.0)
     top_k = min(spec.nz, 5)
     inv_cap = np.clip(np.max(t_3d[:top_k], axis=0) - t2m, 0.0, 5.0)
     inv_eff = np.maximum(inv_sfc, 0.5 * inv_cap)
-    calm_fac = np.clip((3.0 - wspd10) / 1.8, 0.0, 1.0)
-    s_excess = np.clip((rh_frac - 0.965) / 0.035, 0.0, 1.0)
-    lwc_2m_g_m3 = 0.050 * np.power(s_excess, 1.4) * calm_fac * np.clip(inv_eff / 0.4, 0.0, 1.0)
+    calm_fac = np.clip((2.4 - wspd10) / 1.4, 0.0, 1.0)
+    s_excess = np.clip((rh_frac - 0.978) / 0.022, 0.0, 1.0)
+    inv_fac = np.clip((inv_eff - 0.3) / 1.0, 0.0, 1.0)
+    lwc_2m_g_m3 = 0.045 * np.power(s_excess, 1.2) * calm_fac * inv_fac
     beta_fog2m = 144.7 * np.power(lwc_2m_g_m3, 0.88)
     beta_tot = np.maximum(beta_c + beta_fog2m + beta_r + beta_i + beta_s + beta_g + beta_haze + 0.015, 0.05992)
     vis_m = np.clip(2996.0 / beta_tot, 10.0, 50_000.0)

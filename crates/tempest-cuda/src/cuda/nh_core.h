@@ -159,6 +159,7 @@ typedef struct NhSurfaceStatePtrs {
     float* sea_ice_tsfc;   /* Optional sea-ice surface temp [K] */
     float* sea_ice_albedo; /* Optional sea-ice broadband albedo [-] */
     double* lightning_acc;  /* Optional accumulated lightning flash density [flashes km^-2] */
+    float* canopy_water;   /* Optional skin/canopy dew & intercepted water [kg m^-2] */
 } NhSurfaceStatePtrs;
 
 typedef struct NhConstSurfaceStatePtrs {
@@ -191,6 +192,7 @@ typedef struct NhConstSurfaceStatePtrs {
     const float* sea_ice_tsfc;
     const float* sea_ice_albedo;
     const double* lightning_acc;
+    const float* canopy_water;
 } NhConstSurfaceStatePtrs;
 
 typedef struct NhCudaHandle NhCudaHandle;

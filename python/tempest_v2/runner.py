@@ -62,6 +62,7 @@ from tempest_v2.projection import (
 )
 from tempest_v2.verification import (
     compute_mslp_pa,
+    compute_surface_pressure_pa,
     load_station_obs_wx1,
     run_domain_3dvar,
     verify_against_stations,
@@ -294,9 +295,9 @@ def write_forecast_wx1(
     mslp = compute_mslp_pa(
         spec, hs_m, state_3d, theta_sfc_ref=theta_sfc_ref, p_sfc_ref=p_sfc_ref, n_ref_hz=n_ref_hz
     )
-    hs_arr = np.asarray(hs_m, dtype=np.float64)
-    t2m_for_ps = np.maximum(np.asarray(surf_state.get("t2m", np.full((spec.ny, spec.nx), 285.0)), dtype=np.float64), 180.0)
-    ps_pa = (mslp.astype(np.float64) * np.exp(-9.80665 * hs_arr / (287.058 * t2m_for_ps))).astype(np.float32)
+    ps_pa = compute_surface_pressure_pa(
+        spec, hs_m, state_3d, theta_sfc_ref=theta_sfc_ref, p_sfc_ref=p_sfc_ref, n_ref_hz=n_ref_hz
+    )
 
     u10_r = surf_state.get("u10m")
     v10_r = surf_state.get("v10m")

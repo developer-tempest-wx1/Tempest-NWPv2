@@ -35,6 +35,59 @@ from tempest_v2.titan_qc import run_titan_buddy_check
 logger = logging.getLogger("tempest_v2.verification")
 
 
+def _level_thermo_pa_tv(
+    spec: DomainSpec,
+    hs: np.ndarray,
+    state_3d: Dict[str, np.ndarray],
+    k: int,
+    *,
+    theta_sfc_ref: float,
+    p_sfc_ref: float,
+    n_ref_hz: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return `(z_k, p_k, tv_k)` [m, Pa, K] at model level `k`."""
+    z_k = float(spec.vertical.zeta_s[k]) + float(spec.vertical.B_s[k]) * hs
+    ref_k = VerticalGrid.reference_state(
+        z_k[None, :, :],
+        theta_sfc_k=theta_sfc_ref,
+        p_sfc_pa=p_sfc_ref,
+        brunt_vaisala_hz=n_ref_hz,
+    )
+    th_k = ref_k["theta_bar"][0] + np.asarray(state_3d["theta_p"][k], dtype=np.float64)
+    pi_k = np.maximum(1e-4, ref_k["pi_bar"][0] + np.asarray(state_3d["pi_p"][k], dtype=np.float64))
+    t_k = np.maximum(160.0, th_k * pi_k)
+    p_k = P0_PA * np.power(pi_k, 1.0 / KAPPA)
+    qv_arr = state_3d.get("qv")
+    qv_k = np.maximum(0.0, np.asarray(qv_arr[k], dtype=np.float64)) if qv_arr is not None else np.zeros_like(t_k)
+    tv_k = t_k * (1.0 + 0.608 * qv_k)
+    return z_k, p_k, tv_k
+
+
+def compute_surface_pressure_pa(
+    spec: DomainSpec,
+    hs_m: np.ndarray,
+    state_3d: Dict[str, np.ndarray],
+    *,
+    theta_sfc_ref: float = 288.15,
+    p_sfc_ref: float = 101_325.0,
+    n_ref_hz: float = 0.01,
+) -> np.ndarray:
+    """Compute hydrostatic surface air pressure [Pa] at terrain `hs_m` from bottom model layer."""
+    hs = np.asarray(hs_m, dtype=np.float64)
+    z_0, p0, tv0 = _level_thermo_pa_tv(
+        spec,
+        hs,
+        state_3d,
+        0,
+        theta_sfc_ref=theta_sfc_ref,
+        p_sfc_ref=p_sfc_ref,
+        n_ref_hz=n_ref_hz,
+    )
+    return (p0 * np.exp((GRAVITY_M_S2 * np.maximum(z_0 - hs, 0.0)) / (R_D * np.maximum(tv0, 160.0)))).astype(
+        np.float32
+    )
+
+
 def compute_mslp_pa(
     spec: DomainSpec,
     hs_m: np.ndarray,
@@ -44,22 +97,46 @@ def compute_mslp_pa(
     p_sfc_ref: float = 101_325.0,
     n_ref_hz: float = 0.01,
 ) -> np.ndarray:
-    """Compute Mean Sea Level Pressure [Pa] hypsometrically from bottom model layer."""
+    """Compute Mean Sea Level Pressure [Pa] via ECMWF IFS pppmer.F90 / WMO Shuell reduction."""
     hs = np.asarray(hs_m, dtype=np.float64)
-    z_0 = float(spec.vertical.zeta_s[0]) + float(spec.vertical.B_s[0]) * hs
-    ref0 = VerticalGrid.reference_state(
-        z_0[None, :, :],
-        theta_sfc_k=theta_sfc_ref,
-        p_sfc_pa=p_sfc_ref,
-        brunt_vaisala_hz=n_ref_hz,
+    ps = compute_surface_pressure_pa(
+        spec,
+        hs,
+        state_3d,
+        theta_sfc_ref=theta_sfc_ref,
+        p_sfc_ref=p_sfc_ref,
+        n_ref_hz=n_ref_hz,
+    ).astype(np.float64)
+    if float(np.max(np.abs(hs))) <= 1.0:
+        return ps.astype(np.float32)
+
+    # Sample lowest level above shallow nocturnal skin inversion (~180 m AGL) for Shuell T*
+    nz_avail = int(state_3d["theta_p"].shape[0])
+    k_ref = int(np.argmin(np.abs(np.asarray(spec.vertical.zeta_s[:nz_avail], dtype=np.float64) - 180.0))) if nz_avail > 1 else 0
+    z_ref, _p_ref, tv_ref = _level_thermo_pa_tv(
+        spec,
+        hs,
+        state_3d,
+        k_ref,
+        theta_sfc_ref=theta_sfc_ref,
+        p_sfc_ref=p_sfc_ref,
+        n_ref_hz=n_ref_hz,
     )
-    th0 = ref0["theta_bar"][0] + np.asarray(state_3d["theta_p"][0], dtype=np.float64)
-    pi0 = np.maximum(1e-4, ref0["pi_bar"][0] + np.asarray(state_3d["pi_p"][0], dtype=np.float64))
-    t0 = np.maximum(160.0, th0 * pi0)
-    p0 = P0_PA * np.power(pi0, 1.0 / KAPPA)
-    qv0 = np.maximum(0.0, np.asarray(state_3d.get("qv", np.zeros_like(t0))[0], dtype=np.float64))
-    tv0 = t0 * (1.0 + 0.608 * qv0)
-    return (p0 * np.exp((GRAVITY_M_S2 * z_0) / (R_D * np.maximum(tv0, 160.0)))).astype(np.float32)
+    gamma_std = 0.0065
+    t_star = tv_ref + gamma_std * np.maximum(z_ref - hs, 0.0)
+    t_star = np.where(t_star < 255.0, 0.5 * (t_star + 255.0), t_star)
+    t_msl = t_star + gamma_std * hs
+    gamma_eff = np.full_like(hs, gamma_std)
+    warm_both = (t_star > 290.5) & (t_msl > 290.5)
+    t_star = np.where(warm_both, 0.5 * (t_star + 290.5), t_star)
+    gamma_eff = np.where(
+        warm_both,
+        0.0,
+        np.where((~warm_both) & (t_msl > 290.5) & (hs > 1.0), (290.5 - t_star) / np.maximum(hs, 1.0), gamma_eff),
+    )
+    x = (GRAVITY_M_S2 * hs) / (R_D * np.maximum(t_star, 160.0))
+    y = (gamma_eff * hs) / np.maximum(t_star, 160.0)
+    return (ps * np.exp(x * (1.0 - 0.5 * y + (y * y) / 3.0))).astype(np.float32)
 
 
 _OBS_DIR_TS_RE = re.compile(r"^(\d{8})_(\d{2,4})Z$")

@@ -410,7 +410,7 @@ struct NhCudaHandle {
     float *d_albedo_base = nullptr, *d_veg_frac = nullptr;
 
     // 2D / 4-layer prognostic & diagnostic surface state
-    float *d_t_skin = nullptr, *d_snow_swe = nullptr;
+    float *d_t_skin = nullptr, *d_snow_swe = nullptr, *d_canopy_water = nullptr;
     double *d_soil_t = nullptr, *d_soil_m = nullptr;
     float *d_sst_bulk = nullptr, *d_dt_cool = nullptr, *d_dt_warm = nullptr;
     float *d_lake_tbot = nullptr, *d_lake_hmld = nullptr, *d_lake_ctheta = nullptr, *d_lake_hice = nullptr;

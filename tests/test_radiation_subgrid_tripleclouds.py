@@ -221,7 +221,7 @@ def test_clearsky_sw_calibration_june_march_and_land_sea_aerosol() -> None:
 
 
 def test_subgrid_rh_cloud_radiative_impact_and_threshold_continuity() -> None:
-    """Verify Sundqvist subgrid RH cloud cools SW / warms LW at RH=0.94 with zero subgrid jump below uc."""
+    """Verify scale-aware Xu-Randall + aloft subgrid RH cloud cools SW / warms LW aloft without shallow BL false cloud."""
     spec = _make_rad_spec()
     hs = np.zeros((spec.ny, spec.nx), dtype=np.float64)
     _, z_s, _ = spec.vertical.heights_3d(hs)
@@ -230,30 +230,40 @@ def test_subgrid_rh_cloud_radiative_impact_and_threshold_continuity() -> None:
 
     bl_mask = (z_s >= 300.0) & (z_s <= 1400.0)
     qv_50 = np.where(bl_mask, 0.50 * qs_w, 0.25 * qs_w)
-    qv_78 = np.where(bl_mask, 0.78 * qs_w, 0.25 * qs_w)
-    qv_94 = np.where(bl_mask, 0.94 * qs_w, 0.25 * qs_w)
+    qv_85 = np.where(bl_mask, 0.85 * qs_w, 0.25 * qs_w)
+    qv_96 = np.where(bl_mask, 0.96 * qs_w, 0.25 * qs_w)
+    # Moist shallow nocturnal inversion (< 250 m AGL) with zero resolved condensate must NOT spawn fake sky cloud
+    qv_inv = np.where(z_s < 250.0, 0.95 * qs_w, qv_50)
 
     _, sf_50 = _eval_single_step_rad(
         spec, julian_day=100.0, utc_seconds=12.0 * 3600.0, t_sfc_k=283.0, qv_profile=qv_50, enable_microphysics=1
     )
-    _, sf_78 = _eval_single_step_rad(
-        spec, julian_day=100.0, utc_seconds=12.0 * 3600.0, t_sfc_k=283.0, qv_profile=qv_78, enable_microphysics=1
+    _, sf_85 = _eval_single_step_rad(
+        spec, julian_day=100.0, utc_seconds=12.0 * 3600.0, t_sfc_k=283.0, qv_profile=qv_85, enable_microphysics=1
     )
-    _, sf_94 = _eval_single_step_rad(
-        spec, julian_day=100.0, utc_seconds=12.0 * 3600.0, t_sfc_k=283.0, qv_profile=qv_94, enable_microphysics=1
+    _, sf_96 = _eval_single_step_rad(
+        spec, julian_day=100.0, utc_seconds=12.0 * 3600.0, t_sfc_k=283.0, qv_profile=qv_96, enable_microphysics=1
+    )
+    _, sf_inv = _eval_single_step_rad(
+        spec, julian_day=100.0, utc_seconds=12.0 * 3600.0, t_sfc_k=283.0, qv_profile=qv_inv, enable_microphysics=1
     )
 
     sw_50, lw_50 = float(sf_50["sw_down"].mean()), float(sf_50["lw_down"].mean())
-    sw_78, lw_78 = float(sf_78["sw_down"].mean()), float(sf_78["lw_down"].mean())
-    sw_94, lw_94 = float(sf_94["sw_down"].mean()), float(sf_94["lw_down"].mean())
+    sw_85, lw_85 = float(sf_85["sw_down"].mean()), float(sf_85["lw_down"].mean())
+    sw_96, lw_96 = float(sf_96["sw_down"].mean()), float(sf_96["lw_down"].mean())
+    sw_inv, lw_inv = float(sf_inv["sw_down"].mean()), float(sf_inv["lw_down"].mean())
 
-    # Below uc=0.80, RH=0.78 stays clear-sky (only smooth H2O gas absorption difference)
-    assert abs(sw_50 - sw_78) < 25.0
-    assert abs(lw_78 - lw_50) < 12.0
+    # Below aloft uc=0.92, RH=0.85 stays clear-sky (only smooth H2O gas absorption difference)
+    assert abs(sw_50 - sw_85) < 30.0
+    assert abs(lw_85 - lw_50) < 15.0
 
-    # At RH=0.94 with zero resolved qc/qi, subgrid stratus strongly attenuates SW and warms LW
-    assert sw_94 < 0.75 * sw_50, f"Expected >25% subgrid cloud SW attenuation: sw_50={sw_50:.1f}, sw_94={sw_94:.1f}"
-    assert lw_94 > lw_50 + 25.0, f"Expected >+25 W/m^2 subgrid cloud LW warming: lw_50={lw_50:.1f}, lw_94={lw_94:.1f}"
+    # Moist shallow layer (< 250 m AGL) with qc=qi=0 stays clear of spurious subgrid clouds
+    assert abs(sw_inv - sw_50) < 15.0, f"Shallow z<250m inversion should not create sky cloud: sw_50={sw_50:.1f}, sw_inv={sw_inv:.1f}"
+    assert lw_inv < lw_50 + 20.0
+
+    # At RH=0.96 aloft (>= 250 m), subgrid cloud attenuates SW and warms LW
+    assert sw_96 < 0.90 * sw_50, f"Expected >=10% subgrid cloud SW attenuation at RH=0.96: sw_50={sw_50:.1f}, sw_96={sw_96:.1f}"
+    assert lw_96 > lw_50 + 12.0, f"Expected >+12 W/m^2 subgrid cloud LW warming at RH=0.96: lw_50={lw_50:.1f}, lw_96={lw_96:.1f}"
 
 
 def test_tripleclouds_resolved_cloud_and_closed_column_conservation() -> None:
@@ -350,7 +360,8 @@ def test_diagnostics_subgrid_mixed_phase_cloud_cover_and_exp_ran_overlap() -> No
     ref = VerticalGrid.reference_state(z_s, theta_sfc_k=276.0, p_sfc_pa=101_325.0, brunt_vaisala_hz=0.01)
     shape3 = (spec.nz, spec.ny, spec.nx)
 
-    def _run_diag(qv_1col: np.ndarray) -> Dict[str, np.ndarray]:
+    def _run_diag(qv_1col: np.ndarray, qc_1col: np.ndarray | None = None) -> Dict[str, np.ndarray]:
+        qc_arr = np.broadcast_to(qc_1col, shape3).astype(np.float32).copy() if qc_1col is not None else np.zeros(shape3, dtype=np.float32)
         st = {
             "u": np.zeros((spec.nz, spec.ny, spec.nx + 1), dtype=np.float32),
             "v": np.zeros((spec.nz, spec.ny + 1, spec.nx), dtype=np.float32),
@@ -358,7 +369,7 @@ def test_diagnostics_subgrid_mixed_phase_cloud_cover_and_exp_ran_overlap() -> No
             "theta_p": np.broadcast_to(ref["theta_bar"] - VerticalGrid.reference_state(z_s)["theta_bar"], shape3).astype(np.float32).copy(),
             "pi_p": np.broadcast_to(ref["pi_bar"] - VerticalGrid.reference_state(z_s)["pi_bar"], shape3).astype(np.float32).copy(),
             "qv": np.broadcast_to(qv_1col, shape3).astype(np.float32).copy(),
-            "qc": np.zeros(shape3, dtype=np.float32),
+            "qc": qc_arr,
             "qr": np.zeros(shape3, dtype=np.float32),
             "qi": np.zeros(shape3, dtype=np.float32),
             "qs": np.zeros(shape3, dtype=np.float32),
@@ -385,33 +396,37 @@ def test_diagnostics_subgrid_mixed_phase_cloud_cover_and_exp_ran_overlap() -> No
     f_liq = np.clip((t_col - 250.16) / 23.0, 0.0, 1.0) ** 2
     qs_mix = _qsat_from_es(f_liq * _es_water_ifs(t_col) + (1.0 - f_liq) * _es_ice_ifs(t_col), p_col)
 
-    # 1. Dry atmosphere (50% wrt mixed-phase saturation) -> all cloud fractions zero
+    # 1. Dry atmosphere AND clear shallow nocturnal inversion (<250m, RH=0.95, qc=0) -> all cloud fractions zero
     syn_dry = _run_diag(0.50 * qs_mix)
     assert float(syn_dry["tcc"].max()) == 0.0
     assert float(syn_dry["lcc"].max()) == 0.0
     assert float(syn_dry["mcc"].max()) == 0.0
     assert float(syn_dry["hcc"].max()) == 0.0
 
-    # 2. Subgrid BL stratus (p >= 850 hPa, RH=0.95, qc=qi=0) -> high LCC & TCC
-    qv_bl = np.where(p_col >= 85_000.0, 0.95 * qs_w, 0.30 * qs_mix)
-    syn_bl = _run_diag(qv_bl)
+    syn_shallow_clear = _run_diag(np.where(z_s < 250.0, 0.95 * qs_w, 0.30 * qs_mix))
+    assert float(syn_shallow_clear["tcc"].max()) == 0.0
+
+    # 2. Resolved + Xu-Randall BL stratus (p >= 850 hPa, RH=0.98, qc=1.5e-4) -> high LCC & TCC
+    bl_stratus = (p_col >= 85_000.0) & (z_s >= 300.0)
+    qv_bl = np.where(bl_stratus, 0.98 * qs_w, 0.30 * qs_mix)
+    qc_bl = np.where(bl_stratus, 1.5e-4, 0.0)
+    syn_bl = _run_diag(qv_bl, qc_1col=qc_bl)
     assert float(syn_bl["lcc"].mean()) > 0.65
     assert float(syn_bl["tcc"].mean()) > 0.65
     assert float(syn_bl["hcc"].max()) == 0.0
 
-    # 3. Cold upper-tropospheric cirrus (p in 200..400 hPa, T < 245 K, RH_ice = 0.90)
-    # Note liquid RH ~ 55% would miss this cloud without mixed-phase ice saturation!
+    # 3. Cold upper-tropospheric cirrus (p in 200..400 hPa, T < 245 K, RH_ice = 0.94)
     cirrus_mask = (p_col >= 20_000.0) & (p_col <= 40_000.0) & (t_col <= 245.0)
-    qv_cirrus = np.where(cirrus_mask, 0.90 * qs_i, 0.30 * qs_mix)
+    qv_cirrus = np.where(cirrus_mask, 0.94 * qs_i, 0.30 * qs_mix)
     syn_cirrus = _run_diag(qv_cirrus)
     assert float(syn_cirrus["hcc"].mean()) > 0.40
     assert float(syn_cirrus["tcc"].mean()) > 0.40
 
     # 4. Contiguous mid-level cloud overlap obeys max(cf_k) <= tcc <= random_overlap(cf_k)
     mid_mask = (p_col >= 50_000.0) & (p_col <= 75_000.0)
-    qv_mid = np.where(mid_mask, 0.88 * qs_mix, 0.25 * qs_mix)
+    qv_mid = np.where(mid_mask, 0.94 * qs_mix, 0.25 * qs_mix)
     syn_mid = _run_diag(qv_mid)
-    cf_mid_layers = np.where(mid_mask, 1.0 - np.sqrt(np.maximum(0.0, (1.0 - 0.88) / (1.0 - 0.75))), 0.0)
+    cf_mid_layers = np.where(mid_mask, 1.0 - np.sqrt(np.maximum(0.0, (1.0 - 0.94) / (1.0 - 0.88))), 0.0)
     cf_max = float(np.max(cf_mid_layers))
     cf_rand = float(1.0 - np.prod(1.0 - cf_mid_layers, axis=0).mean())
     tcc_mid = float(syn_mid["tcc"].mean())

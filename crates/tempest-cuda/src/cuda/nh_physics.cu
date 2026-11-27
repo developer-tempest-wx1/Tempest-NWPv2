@@ -167,7 +167,7 @@ __device__ inline float lw_band_planck_flux(int band, float t_k) {
 }
 
 __device__ inline void eval_layer_cloud_subgrid(
-    float p_pa, float t_k, float dz, float rho,
+    float p_pa, float t_k, float z_agl, float dz, float rho,
     float qv, float qc, float qi, float qs, int enable_subgrid_rh,
     float& cf_out, float& qc_rad, float& qi_rad
 ) {
@@ -177,17 +177,28 @@ __device__ inline void eval_layer_cloud_subgrid(
     const float es_mix = f_liq * es_water(t_k) + (1.0f - f_liq) * es_ice(t_k);
     const float qs_mix = fminf(0.1f, fmaxf(1e-7f, qsat_from_es(es_mix, p_pa)));
     const float rh = fminf(1.0f, fmaxf(0.0f, qv / qs_mix));
-    const float uc = (p_pa >= 80000.0f) ? 0.80f : 0.75f;
 
+    // Classical Xu & Randall (1996) condensate-coupled cloud fraction (prevents zero-condensate stratus).
+    const float q_cond = fmaxf(0.0f, qc + qi + 0.10f * qs);
+    float cf_xr = 0.0f;
+    if (q_cond > 1.0e-9f) {
+        const float rh_c = fminf(rh, 0.9999f);
+        const float denom = powf(fmaxf((1.0f - rh_c) * qs_mix, 1.0e-7f), 0.49f);
+        cf_xr = powf(fmaxf(rh_c, 1.0e-4f), 0.25f) * (1.0f - expf(-100.0f * q_cond / denom));
+    }
+
+    // Scale-aware 2.5 km subgrid RH partial cloudiness ONLY above shallow surface inversion (z_agl >= 250 m).
+    const float uc = (p_pa >= 80000.0f) ? 0.92f : 0.88f;
     float cf_rh = 0.0f;
-    if (enable_subgrid_rh != 0 && p_pa >= 15000.0f && rh > uc) {
+    if (enable_subgrid_rh != 0 && z_agl >= 250.0f && p_pa >= 15000.0f && rh > uc) {
         cf_rh = 1.0f - sqrtf(fmaxf(0.0f, (1.0f - rh) / fmaxf(1.0f - uc, 1e-4f)));
     }
-    const float cf_res = 1.0f - expf(-32.0f * rho * fmaxf(0.0f, qc + qi + 0.10f * qs) * dz);
-    cf_out = fminf(1.0f, fmaxf(cf_rh, cf_res));
+
+    cf_out = fminf(1.0f, fmaxf(cf_xr, cf_rh));
     if (cf_out < 1e-3f) cf_out = 0.0f;
 
-    const float q_sub = (cf_rh > 1e-3f) ? (0.12f * cf_rh * cf_rh * (1.0f - uc) * qs_mix) : 0.0f;
+    // Optically thin subgrid condensate only where subgrid RH cloud activates above 250 m AGL.
+    const float q_sub = (cf_rh > 1e-3f) ? (0.06f * cf_rh * cf_rh * (1.0f - uc) * qs_mix) : 0.0f;
     qc_rad = fmaxf(qc, f_liq * q_sub);
     qi_rad = fmaxf(qi, (1.0f - f_liq) * q_sub);
 }
@@ -651,7 +662,7 @@ __global__ void nh_radiation_ecrad_kernel(
                              z_c, dz_c, thb_c, pib_c, th_c, pi_c, t_c, p_c, rho_c);
             float qv_c, qc_c, qr_c, qi_c, qs_c, cf_c, qc_rc, qi_rc;
             eval_radiation_moist(cfg, col, qv, qc, qr, qi, qs, qv_c, qc_c, qr_c, qi_c, qs_c);
-            eval_layer_cloud_subgrid(p_c, t_c, dz_c, rho_c, qv_c, qc_c, qi_c, qs_c, enable_subgrid_rh,
+            eval_layer_cloud_subgrid(p_c, t_c, fmaxf(0.0f, z_c - hs), dz_c, rho_c, qv_c, qc_c, qi_c, qs_c, enable_subgrid_rh,
                                      cf_c, qc_rc, qi_rc);
 
             for (int32_t k = 0; k < nz; ++k) {
@@ -684,7 +695,7 @@ __global__ void nh_radiation_ecrad_kernel(
                     eval_cell_thermo(cfg, g, k + 1, col, hs, pi_sfc_f, thp, pip, qv, qc, qr, qi, qs, qg,
                                      z_n, dz_n, thbn, pibn, thn, pin, t_n, pn, rhon);
                     eval_radiation_moist(cfg, idx_top, qv, qc, qr, qi, qs, qv_n, qc_n, qr_n, qi_n, qs_n);
-                    eval_layer_cloud_subgrid(pn, t_n, dz_n, rhon, qv_n, qc_n, qi_n, qs_n, enable_subgrid_rh,
+                    eval_layer_cloud_subgrid(pn, t_n, fmaxf(0.0f, z_n - hs), dz_n, rhon, qv_n, qc_n, qi_n, qs_n, enable_subgrid_rh,
                                              cf_n, qc_rn, qi_rn);
                 }
 
@@ -759,7 +770,7 @@ __global__ void nh_radiation_ecrad_kernel(
                     eval_cell_thermo(cfg, g, k - 1, col, hs, pi_sfc_f, thp, pip, qv, qc, qr, qi, qs, qg,
                                      z_p, dz_p, thbp, pibp, thp_v, pip_v, t_p, pp, rhop);
                     eval_radiation_moist(cfg, idx_below, qv, qc, qr, qi, qs, qv_p, qc_p, qr_p, qi_p, qs_p);
-                    eval_layer_cloud_subgrid(pp, t_p, dz_p, rhop, qv_p, qc_p, qi_p, qs_p, enable_subgrid_rh,
+                    eval_layer_cloud_subgrid(pp, t_p, fmaxf(0.0f, z_p - hs), dz_p, rhop, qv_p, qc_p, qi_p, qs_p, enable_subgrid_rh,
                                              cf_p, qc_rp, qi_rp);
 
                     if (cf_c > 0.0f || cf_p > 0.0f) {
@@ -801,7 +812,7 @@ __global__ void nh_radiation_ecrad_kernel(
                          z_c, dz_c, thb_c, pib_c, th_c, pi_c, t_c, p_c, rho_c);
         float qv_c, qc_c, qr_c, qi_c, qs_c, cf_c, qc_rc, qi_rc;
         eval_radiation_moist(cfg, col, qv, qc, qr, qi, qs, qv_c, qc_c, qr_c, qi_c, qs_c);
-        eval_layer_cloud_subgrid(p_c, t_c, dz_c, rho_c, qv_c, qc_c, qi_c, qs_c, enable_subgrid_rh,
+        eval_layer_cloud_subgrid(p_c, t_c, fmaxf(0.0f, z_c - hs), dz_c, rho_c, qv_c, qc_c, qi_c, qs_c, enable_subgrid_rh,
                                  cf_c, qc_rc, qi_rc);
 
         rad_a0[col] = 1.0f - emis_sfc;
@@ -822,7 +833,7 @@ __global__ void nh_radiation_ecrad_kernel(
                 eval_cell_thermo(cfg, g, k + 1, col, hs, pi_sfc_f, thp, pip, qv, qc, qr, qi, qs, qg,
                                  z_n, dz_n, thbn, pibn, thn, pin, t_n, pn, rhon);
                 eval_radiation_moist(cfg, idx_top, qv, qc, qr, qi, qs, qv_n, qc_n, qr_n, qi_n, qs_n);
-                eval_layer_cloud_subgrid(pn, t_n, dz_n, rhon, qv_n, qc_n, qi_n, qs_n, enable_subgrid_rh,
+                eval_layer_cloud_subgrid(pn, t_n, fmaxf(0.0f, z_n - hs), dz_n, rhon, qv_n, qc_n, qi_n, qs_n, enable_subgrid_rh,
                                          cf_n, qc_rn, qi_rn);
             }
             const float t_bot_if = (k == 0) ? t_c : 0.5f * (t_prev + t_c);
@@ -891,7 +902,7 @@ __global__ void nh_radiation_ecrad_kernel(
                 eval_cell_thermo(cfg, g, k - 1, col, hs, pi_sfc_f, thp, pip, qv, qc, qr, qi, qs, qg,
                                  z_p, dz_p, thbp, pibp, thp_v, pip_v, t_p, pp, rhop);
                 eval_radiation_moist(cfg, idx_below, qv, qc, qr, qi, qs, qv_p, qc_p, qr_p, qi_p, qs_p);
-                eval_layer_cloud_subgrid(pp, t_p, dz_p, rhop, qv_p, qc_p, qi_p, qs_p, enable_subgrid_rh,
+                eval_layer_cloud_subgrid(pp, t_p, fmaxf(0.0f, z_p - hs), dz_p, rhop, qv_p, qc_p, qi_p, qs_p, enable_subgrid_rh,
                                          cf_p, qc_rp, qi_rp);
             }
             const float t_bot_if = (k > 0) ? 0.5f * (t_p + t_c) : t_c;
@@ -1120,7 +1131,7 @@ __global__ void nh_surface_and_lsm_kernel(
     const float* z0m_base, const float* albedo_base, const float* veg_frac,
     const float* sw_down, const float* lw_down,
     const float* precip_liq_rate, const float* precip_ice_rate,
-    float* t_skin, double* soil_t, double* soil_m, float* snow_swe,
+    float* t_skin, double* soil_t, double* soil_m, float* snow_swe, float* canopy_water,
     float* sst_bulk, float* dt_cool, float* dt_warm,
     float* lake_tbot, float* lake_hmld, float* lake_ctheta, float* lake_hice,
     const float* sea_ice_frac, const float* sea_ice_thick, const float* sea_ice_tsfc,
@@ -1214,15 +1225,21 @@ __global__ void nh_surface_and_lsm_kernel(
 
         const float f_sm = fminf(1.0f, fmaxf(0.05f, (ms0_f - th_wilt) / fmaxf(th_fc - th_wilt, 0.05f)));
         const float f_rad = (0.55f * sw_in * 2.0f / 100.0f + 0.02f) / (0.55f * sw_in * 2.0f / 100.0f + 1.0f);
-        // Soil-water freezing suppression (ecLand vsurf_mod.F90: frozen top soil restricts liquid capillary transport)
-        const float f_frz = (ts0_f >= 274.15f) ? 1.0f
-                          : ((ts0_f <= 271.15f) ? 0.10f : (0.10f + 0.90f * (ts0_f - 271.15f) / 3.0f));
+        // Soil-water freezing suppression only below 273.15 K (ecLand vsurf_mod.F90)
+        const float f_frz = (ts0_f >= 273.15f) ? 1.0f
+                          : ((ts0_f <= 270.15f) ? 0.15f : (0.15f + 0.85f * (ts0_f - 270.15f) / 3.0f));
         // Jarvis (1976) cold-season stomatal dormancy for T < 288.15 K (leaves warm/heatwave regimes >= 288 K untouched)
         const float dt_cold = fmaxf(0.0f, 288.15f - fmaxf(t_a_at_sfc, 270.15f));
-        const float f_temp = fmaxf(0.20f, 1.0f - 0.0025f * dt_cold * dt_cold);
+        const float f_temp = fmaxf(0.30f, 1.0f - 0.0025f * dt_cold * dt_cold);
         const float r_canopy = 110.0f / fmaxf(f_sm * f_rad * f_temp * f_frz, 0.02f);
         const float r_soil = 80.0f / fmaxf(f_sm * f_frz, 0.04f);
-        float beta_ev = snow_cov + (1.0f - snow_cov) * f_sm * (1.0f - 0.5f * veg_v);
+        // HTESSEL/Deardorff skin & canopy dew/interception reservoir [kg m^-2]
+        const float w_can_max = fmaxf(0.15f, 0.20f * (0.5f + veg_v));
+        float w_can = canopy_water ? fminf(w_can_max, fmaxf(0.0f, canopy_water[col])) : 0.0f;
+        const float f_wet = fminf(1.0f, fmaxf(0.0f, w_can / w_can_max));
+        float beta_dry = f_sm * (1.0f - 0.5f * veg_v);
+        float beta_nosnow = f_wet + (1.0f - f_wet) * beta_dry;
+        float beta_ev = snow_cov + (1.0f - snow_cov) * beta_nosnow;
 
         t_sk_new = t_skin ? fminf(340.0f, fmaxf(210.0f, t_skin[col])) : ts0_f;
         if (t_sk_new <= 0.0f) t_sk_new = ts0_f;
@@ -1247,7 +1264,9 @@ __global__ void nh_surface_and_lsm_kernel(
             const float g_exch = ch_v * wspd_eff;
             const float beta_veg = 1.0f / (1.0f + g_exch * r_canopy);
             const float beta_bare = 1.0f / (1.0f + g_exch * r_soil);
-            beta_ev = snow_cov * 1.0f + (1.0f - snow_cov) * (veg_v * beta_veg + (1.0f - veg_v) * beta_bare);
+            beta_dry = veg_v * beta_veg + (1.0f - veg_v) * beta_bare;
+            beta_nosnow = f_wet + (1.0f - f_wet) * beta_dry;
+            beta_ev = snow_cov * 1.0f + (1.0f - snow_cov) * beta_nosnow;
             const float lat_sfc = (swe > 0.1f) ? LS0_F : LV0_F;
             const float flhc = rho_a * CP_D_F * g_exch / pi_s;
 
@@ -1328,8 +1347,22 @@ __global__ void nh_surface_and_lsm_kernel(
         d_t[0] += g0_flux_d;
         solve_tridiag_4(a_t, b_t, c_t, d_t, ts_soil);
 
-        const double evap_ms = fmax(0.0, static_cast<double>(le_flux) / (LV0 * 1000.0)) * (1.0 - static_cast<double>(snow_cov));
-        const double infil_ms = static_cast<double>(p_liq) / 1000.0 + static_cast<double>(melt_mass) / (1000.0 * dt_s) - evap_ms;
+        const float lat_sfc_fin = (swe > 0.1f) ? LS0_F : LV0_F;
+        const float p_liq_kgm2 = p_liq * dt_f;
+        const float p_int_kgm2 = (1.0f - snow_cov) * fminf(fmaxf(0.0f, w_can_max - w_can), (0.25f + 0.50f * veg_v) * p_liq_kgm2);
+        const float dew_kgm2 = (1.0f - snow_cov) * fmaxf(0.0f, -le_flux * dt_f / lat_sfc_fin);
+        const float frac_can_evap = (beta_nosnow > 1e-6f) ? fminf(1.0f, f_wet / beta_nosnow) : 0.0f;
+        const float evap_tot_kgm2 = (1.0f - snow_cov) * fmaxf(0.0f, le_flux * dt_f / lat_sfc_fin);
+        const float w_can_avail = w_can + p_int_kgm2 + dew_kgm2;
+        const float evap_can_kgm2 = fminf(w_can_avail, frac_can_evap * evap_tot_kgm2);
+        w_can = w_can_avail - evap_can_kgm2;
+        const float can_overflow_kgm2 = fmaxf(0.0f, w_can - w_can_max);
+        w_can -= can_overflow_kgm2;
+        if (canopy_water) canopy_water[col] = fminf(w_can_max, fmaxf(0.0f, w_can));
+
+        const double evap_soil_ms = fmax(0.0, static_cast<double>(evap_tot_kgm2 - evap_can_kgm2)) / (1000.0 * dt_s);
+        const double p_through_ms = fmax(0.0, static_cast<double>(p_liq_kgm2 - p_int_kgm2 + can_overflow_kgm2)) / (1000.0 * dt_s);
+        const double infil_ms = p_through_ms + static_cast<double>(melt_mass) / (1000.0 * dt_s) - evap_soil_ms;
         double hyd_d[4], hyd_k[4];
         for (int m = 0; m < 4; ++m) {
             const double sr = fmin(1.0, fmax(0.05, ms_soil[m] / th_sat_d));
@@ -1510,6 +1543,7 @@ __global__ void nh_surface_and_lsm_kernel(
         }
     }
 
+    if (canopy_water && lsm_v < 0.5f) canopy_water[col] = 0.0f;
     if (t_skin) t_skin[col] = t_sk_new;
     if (shf) shf[col] = h_flux;
     if (lhf) lhf[col] = le_flux;
@@ -2266,6 +2300,8 @@ __global__ void nh_microphysics_kernel(
     DeviceStaticGrid g,
     double dt_s,
     const float* lsm,
+    const float* ustar,
+    const float* z0m_base,
     const float* w,
     float* thp, float* pip,
     float* qv, float* qc, float* qr, float* qi, float* qs, float* qg,
@@ -2291,6 +2327,12 @@ __global__ void nh_microphysics_kernel(
     float* rho_f = mair_f + n_s;
     const float lsm_v = lsm ? lsm[col] : 1.0f;
     const float n_drop = static_cast<float>((lsm_v >= 0.5f) ? pcfg.cloud_num_land : pcfg.cloud_num_sea);
+    float v_dep_fog_k0 = 0.0f;
+    if (lsm_v >= 0.5f) {
+        const float us_loc = ustar ? fmaxf(0.05f, ustar[col]) : 0.15f;
+        const float z0_loc = z0m_base ? fminf(1.0f, fmaxf(0.01f, z0m_base[col])) : 0.20f;
+        v_dep_fog_k0 = fminf(0.045f, 0.012f + 0.04f * us_loc * (0.5f + z0_loc));
+    }
     constexpr float T_HOM = 236.15f; // -37C homogeneous freezing threshold (SLW preserved for T > 236.15 K!)
 
     // Phase-pair latent heat table [src][dst] in J/kg: 0=v, 1=c, 2=r, 3=i, 4=s, 5=g
@@ -2592,7 +2634,8 @@ __global__ void nh_microphysics_kernel(
                 const float t_k = tk_scratch[idx];
                 const float p_k = rho_act * R_D_F * t_k;
                 const float n_drop_k = (pcfg.cy46_physics != 0) ? cy46_cdnc_m3(p_k, k) : n_drop;
-                const float vt = mp_fall_speed(sp_id, rho_act, t_k, static_cast<float>(q_k), n_drop_k, n0_rain_col);
+                float vt = mp_fall_speed(sp_id, rho_act, t_k, static_cast<float>(q_k), n_drop_k, n0_rain_col);
+                if (sp_id == 1 && k == 0) vt += v_dep_fog_k0;
                 max_cfl = fmaxf(max_cfl, vt * dt_f / dz_scratch[idx]);
             }
         }
@@ -2615,7 +2658,8 @@ __global__ void nh_microphysics_kernel(
                     const float t_k = tk_scratch[idx];
                     const float p_k = rho_act * R_D_F * t_k;
                     const float n_drop_k = (pcfg.cy46_physics != 0) ? cy46_cdnc_m3(p_k, k) : n_drop;
-                    const float vt = mp_fall_speed(sp_id, rho_act, t_k, q_k_f, n_drop_k, n0_rain_col);
+                    float vt = mp_fall_speed(sp_id, rho_act, t_k, q_k_f, n_drop_k, n0_rain_col);
+                    if (sp_id == 1 && k == 0) vt += v_dep_fog_k0;
                     const float cfl_f = fminf(0.95f, vt * dt_sub_f / dz_k);
                     flux_out = mk * static_cast<double>(cfl_f);
                 }
@@ -2750,6 +2794,7 @@ int32_t ensure_physics_buffers(NhCudaHandle* h) {
     NH_CUDA_CHECK(alloc_z(&h->d_soil_t, 4 * n2));
     NH_CUDA_CHECK(alloc_z(&h->d_soil_m, 4 * n2));
     NH_CUDA_CHECK(alloc_z(&h->d_snow_swe, n2));
+    NH_CUDA_CHECK(alloc_z(&h->d_canopy_water, n2));
     NH_CUDA_CHECK(alloc_z(&h->d_sst_bulk, n2));
     NH_CUDA_CHECK(alloc_z(&h->d_dt_cool, n2));
     NH_CUDA_CHECK(alloc_z(&h->d_dt_warm, n2));
@@ -2813,7 +2858,7 @@ void nh_physics_free_buffers(NhCudaHandle* h) {
     cf(h->d_lat_deg); cf(h->d_lon_deg); cf(h->d_lsm); cf(h->d_lake_mask);
     cf(h->d_soil_type); cf(h->d_bathy_depth_m); cf(h->d_z0m_base);
     cf(h->d_albedo_base); cf(h->d_veg_frac);
-    cf(h->d_t_skin); cd(h->d_soil_t); cd(h->d_soil_m); cf(h->d_snow_swe);
+    cf(h->d_t_skin); cd(h->d_soil_t); cd(h->d_soil_m); cf(h->d_snow_swe); cf(h->d_canopy_water);
     cf(h->d_sst_bulk); cf(h->d_dt_cool); cf(h->d_dt_warm);
     cf(h->d_lake_tbot); cf(h->d_lake_hmld); cf(h->d_lake_ctheta); cf(h->d_lake_hice);
     cd(h->d_rain_acc); cd(h->d_snow_acc); cd(h->d_graupel_acc); cd(h->d_lightning_acc);
@@ -2926,6 +2971,11 @@ int32_t nh_cuda_upload_surface(NhCudaHandle* h, const NhConstSurfaceStatePtrs* s
     } else {
         NH_CUDA_CHECK(cudaMemset(h->d_lightning_acc, 0, n2 * sizeof(double)));
     }
+    if (src->canopy_water) {
+        if (cp(h->d_canopy_water, src->canopy_water, n2) != 0) return -1;
+    } else {
+        NH_CUDA_CHECK(cudaMemset(h->d_canopy_water, 0, n2 * sizeof(float)));
+    }
     return 0;
 }
 
@@ -2978,6 +3028,7 @@ int32_t nh_cuda_download_surface(NhCudaHandle* h, const NhSurfaceStatePtrs* dst)
     if (cp(dst->sea_ice_tsfc, h->d_sea_ice_tsfc, n2) != 0) return -1;
     if (cp(dst->sea_ice_albedo, h->d_sea_ice_albedo, n2) != 0) return -1;
     if (cp_d(dst->lightning_acc, h->d_lightning_acc, n2) != 0) return -1;
+    if (cp(dst->canopy_water, h->d_canopy_water, n2) != 0) return -1;
     return 0;
 }
 
@@ -3035,7 +3086,7 @@ int32_t nh_cuda_step_physics(NhCudaHandle* h, double dt_s) {
             h->d_lsm, h->d_lake_mask, h->d_soil_type, h->d_bathy_depth_m,
             h->d_z0m_base, h->d_albedo_base, h->d_veg_frac,
             h->d_sw_down, h->d_lw_down, h->d_precip_liq_rate, h->d_precip_ice_rate,
-            h->d_t_skin, h->d_soil_t, h->d_soil_m, h->d_snow_swe,
+            h->d_t_skin, h->d_soil_t, h->d_soil_m, h->d_snow_swe, h->d_canopy_water,
             h->d_sst_bulk, h->d_dt_cool, h->d_dt_warm,
             h->d_lake_tbot, h->d_lake_hmld, h->d_lake_ctheta, h->d_lake_hice,
             h->d_sea_ice_frac, h->d_sea_ice_thick, h->d_sea_ice_tsfc,
@@ -3088,7 +3139,7 @@ int32_t nh_cuda_step_physics(NhCudaHandle* h, double dt_s) {
         // 4. 6-Class Mixed-Phase Microphysics + SLW Preservation + Subcycled Fallout
         if (h->pcfg.enable_microphysics && h->cfg.has_moist) {
             nh_microphysics_kernel<<<grid, block>>>(
-                h->cfg, h->pcfg, g, dt_s, h->d_lsm, h->d_w,
+                h->cfg, h->pcfg, g, dt_s, h->d_lsm, h->d_ustar, h->d_z0m_base, h->d_w,
                 h->d_thp, h->d_pip, h->d_qv, h->d_qc, h->d_qr, h->d_qi, h->d_qs, h->d_qg,
                 h->d_rain_acc, h->d_snow_acc, h->d_graupel_acc, h->d_lightning_acc,
                 h->d_precip_liq_rate, h->d_precip_ice_rate,
