@@ -446,6 +446,7 @@ def write_forecast_wx1(
             "srh_0_3km": "m2 s-2",
             "freezing_level_m": "m",
             "vis_m": "m",
+            "vis_fog_m": "m",
             "precip_rate": "kg m-2 s-1",
         }
         for k, arr in syn_fields.items():

@@ -690,6 +690,11 @@ def compute_synoptic_convective_2d(
     beta_fog2m = 144.7 * np.power(lwc_2m_g_m3, 0.88)
     beta_tot = np.maximum(beta_c + beta_fog2m + beta_r + beta_i + beta_s + beta_g + beta_haze + 0.015, 0.05992)
     vis_m = np.clip(2996.0 / beta_tot, 10.0, 50_000.0)
+    # Fog/mist-only visibility excludes falling precip (qr, qs, qg) and blowing-snowstorm ice crystals
+    ice_fog_mask = (t2m < 263.15) & (wspd10 < 3.0) & (qs[0] < 1.0e-5)
+    beta_i_fog = np.where(ice_fog_mask, beta_i, 0.0)
+    beta_fog_only = np.maximum(beta_c + beta_fog2m + beta_i_fog + beta_haze + 0.015, 0.05992)
+    vis_fog_m = np.clip(2996.0 / beta_fog_only, 10.0, 50_000.0)
 
     # Yair et al. (2010) Lightning Potential Index [J kg^-1] over mixed-phase charging zone (-20..0 C)
     w_raw = state_3d.get("w")
@@ -731,5 +736,6 @@ def compute_synoptic_convective_2d(
         "srh_0_3km": srh_0_3km.astype(np.float32),
         "freezing_level_m": freezing_level_m.astype(np.float32),
         "vis_m": vis_m.astype(np.float32),
+        "vis_fog_m": vis_fog_m.astype(np.float32),
         "precip_rate": precip_rate.astype(np.float32),
     }

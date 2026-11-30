@@ -200,7 +200,7 @@ __device__ inline void eval_layer_cloud_subgrid(
     if (cf_out < 1e-3f) cf_out = 0.0f;
 
     // Optically thin subgrid condensate only where subgrid RH cloud activates above 250 m AGL.
-    const float q_sub = (cf_rh > 1e-3f) ? (0.06f * cf_rh * cf_rh * (1.0f - uc) * qs_mix) : 0.0f;
+    const float q_sub = (cf_rh > 1e-3f) ? (0.15f * cf_rh * cf_rh * (1.0f - uc) * qs_mix) : 0.0f;
     qc_rad = fmaxf(qc, f_liq * q_sub);
     qi_rad = fmaxf(qi, (1.0f - f_liq) * q_sub);
 }
@@ -411,9 +411,9 @@ __device__ inline void sw_layer_region_optics(
 }
 
 __device__ inline float cy46_cdnc_m3(float p_pa, int32_t k) {
-    // Gleeson et al. (2024) HARMONIE-AROME Cy46 Sec. 2.5.1: uniform land/sea linear profile, 0.25x at lowest level
+    // Gleeson et al. (2024) HARMONIE-AROME Cy46 Sec. 2.5.1 linear profile; 0.70x at k=0 avoids double-draining fog alongside Katata canopy impaction
     float n = 250.0e6f * fminf(1.2f, fmaxf(0.05f, p_pa / 100000.0f));
-    if (k == 0) n *= 0.25f;
+    if (k == 0) n *= 0.70f;
     return n;
 }
 
@@ -607,7 +607,9 @@ __global__ void nh_radiation_ecrad_kernel(
     float alb_sfc = alb0;
     if (lsm_v >= 0.5f && snow_v > 0.0f) {
         const float sf = fminf(1.0f, snow_v / 15.0f);
-        alb_sfc = (1.0f - sf) * alb0 + sf * 0.72f;
+        const float f_forest_rad = fminf(1.0f, fmaxf(0.0f, (0.185f - alb0) / 0.045f));
+        const float alb_snow_rad = 0.72f * (1.0f - f_forest_rad) + 0.30f * f_forest_rad;
+        alb_sfc = (1.0f - sf) * alb0 + sf * alb_snow_rad;
     } else if (lsm_v < 0.5f && lake_v >= 0.5f && hice_v > 1e-4f) {
         alb_sfc = 0.55f;
     } else if (sic_v > 1e-4f) {
@@ -1035,7 +1037,7 @@ __device__ inline float psih_jimenez(float zol) {
 __device__ inline void solve_mo_sfclayrev(
     float za, float u_spd, float thv_a, float thv_s,
     float z0m, float z0h, float& ustar, float& zol_out, float& cm_out, float& ch_out,
-    float ri_max = 1.0e6f
+    float ri_max = 1.0e6f, float zol_max = 8.0f
 ) {
     const float dthv = thv_a - thv_s;
     const float wspd = fmaxf(u_spd, 0.3f);
@@ -1044,12 +1046,12 @@ __device__ inline void solve_mo_sfclayrev(
     const float ln_zm = logf(fmaxf(za / fmaxf(z0m, 1e-5f), 1.5f));
     const float ln_zh = logf(fmaxf(za / fmaxf(z0h, 1e-6f), 1.5f));
 
-    float zol = fminf(fmaxf(rib * ln_zm, -10.0f), 5.0f);
+    float zol = fminf(fmaxf(rib * ln_zm, -10.0f), fminf(5.0f, zol_max));
     for (int it = 0; it < 10; ++it) {
         const float denom_m = fmaxf(ln_zm - psim_jimenez(zol) + psim_jimenez(zol * z0m / za), 0.5f);
         const float denom_h = fmaxf(ln_zh - psih_jimenez(zol) + psih_jimenez(zol * z0h / za), 0.5f);
         const float zol_new = rib * (denom_m * denom_m) / denom_h;
-        zol = fminf(fmaxf(0.5f * zol + 0.5f * zol_new, -12.0f), 8.0f);
+        zol = fminf(fmaxf(0.5f * zol + 0.5f * zol_new, -12.0f), zol_max);
     }
     const float denom_m = fmaxf(ln_zm - psim_jimenez(zol) + psim_jimenez(zol * z0m / za), 0.5f);
     const float denom_h = fmaxf(ln_zh - psih_jimenez(zol) + psih_jimenez(zol * z0h / za), 0.5f);
@@ -1063,7 +1065,8 @@ __device__ inline void solve_coare36(
     float za, float u_spd, float t_a, float th_a, float qv_a, float p_a,
     float t_s, float th_s, float p_s, float bathy_depth_m,
     float& ustar, float& z0m, float& z0h, float& zol_out, float& cm_out, float& ch_out,
-    float& q_sea_sat, float& wspd_out
+    float& q_sea_sat, float& wspd_out,
+    float ri_max = 1.0e6f, float zol_max = 8.0f
 ) {
     // COARE 3.6 bulk algorithm (Fairall et al. 2003/2019; Edson et al. 2013; 0.98 sea-salt factor)
     q_sea_sat = 0.98f * qsat_water(t_s, p_s);
@@ -1079,7 +1082,7 @@ __device__ inline void solve_coare36(
 
     for (int it = 0; it < 8; ++it) {
         const float wspd = sqrtf(u_spd * u_spd + ug * ug);
-        solve_mo_sfclayrev(za, wspd, thv_a, thv_s, z0m, z0h, ustar, zol, cm, ch);
+        solve_mo_sfclayrev(za, wspd, thv_a, thv_s, z0m, z0h, ustar, zol, cm, ch, ri_max, zol_max);
         const float ln_10 = logf(10.0f / fmaxf(z0m, 1e-6f));
         const float u10n = ustar / KARMAN_F * ln_10;
         const float charn = fminf(0.028f, fmaxf(0.0f, 0.0017f * u10n - 0.005f));
@@ -1099,7 +1102,7 @@ __device__ inline void solve_coare36(
         ug = (bf > 0.0f) ? fmaxf(0.25f, 1.2f * cbrtf(bf * 600.0f)) : 0.20f;
     }
     const float wspd = sqrtf(u_spd * u_spd + ug * ug);
-    solve_mo_sfclayrev(za, wspd, thv_a, thv_s, z0m, z0h, ustar, zol, cm, ch);
+    solve_mo_sfclayrev(za, wspd, thv_a, thv_s, z0m, z0h, ustar, zol, cm, ch, ri_max, zol_max);
     zol_out = zol; cm_out = cm; ch_out = ch; wspd_out = wspd;
     (void)t_a; (void)p_a;
 }
@@ -1210,41 +1213,69 @@ __global__ void nh_surface_and_lsm_kernel(
         const float ms0_f = static_cast<float>(ms_soil[0]);
         float swe = snow_swe ? fmaxf(0.0f, snow_swe[col] + p_ice * dt_f) : 0.0f;
         const float snow_cov = fminf(1.0f, swe / 15.0f);
-        const float alb = (1.0f - snow_cov) * alb_base_v + snow_cov * 0.72f;
+        const float f_high_veg = fminf(1.0f, fmaxf(0.0f, (z0_base_v - 0.15f) / 0.65f));
+        const float d_snow_m = swe / 250.0f; // compacted mid-winter snow density rho_s = 250 kg/m^3
+        const float alb_snow_eff = 0.72f * (1.0f - f_high_veg) + 0.30f * f_high_veg;
+        const float alb = (1.0f - snow_cov) * alb_base_v + snow_cov * alb_snow_eff;
         const float emis = (1.0f - snow_cov) * 0.96f + snow_cov * 0.985f;
-        z0m_v = fmaxf(1e-3f, (1.0f - snow_cov) * z0_base_v + snow_cov * 0.002f);
-        const float f_tall = fminf(1.0f, fmaxf(0.0f, (z0_base_v - 0.5f) / 1.0f));
-        const float z0h_land = fmaxf(1e-5f, z0_base_v * (0.01f + 0.09f * f_tall));
-        z0h_v = fmaxf(1e-5f, (1.0f - snow_cov) * z0h_land + snow_cov * 2.0e-4f);
+        const float f_tall_snow = fminf(1.0f, fmaxf(0.0f, (z0_base_v - 0.08f) / 0.32f));
+        const float z0m_snow = (1.0f - f_tall_snow) * 0.002f + f_tall_snow * z0_base_v * expf(-0.5f * d_snow_m);
+        z0m_v = fmaxf(1e-3f, (1.0f - snow_cov) * z0_base_v + snow_cov * z0m_snow);
+        const float z0h_land = fmaxf(1e-5f, z0_base_v * (0.01f + 0.09f * fmaxf(veg_v, f_high_veg)));
+        const float z0h_snow = fmaxf(1e-5f, (1.0f - f_tall_snow) * 2.0e-4f + f_tall_snow * z0h_land);
+        z0h_v = fmaxf(1e-5f, (1.0f - snow_cov) * z0h_land + snow_cov * z0h_snow);
 
         const float r_abs = (1.0f - alb) * sw_in + emis * lw_in;
         // ECMWF IFS HTESSEL / ecLand Part IV Table 8.2 skin conductivity [W m^-2 K^-1]:
         // Bare ground: 15/15, low veg (crops/grass): 10/10, high veg (forest): 20 unstable / 15 stable.
-        const float f_high_veg = fminf(1.0f, fmaxf(0.0f, (z0_base_v - 0.15f) / 0.65f));
         const float lam_veg_u = 10.0f * (1.0f - f_high_veg) + 20.0f * f_high_veg;
         const float lam_veg_s = 10.0f * (1.0f - f_high_veg) + 15.0f * f_high_veg;
         const float lam_unstab = 15.0f * (1.0f - veg_v) + lam_veg_u * veg_v;
         const float lam_stab = 15.0f * (1.0f - veg_v) + lam_veg_s * veg_v;
-        // Snowpack series thermal resistance (Douville et al. 1995 / ecLand FSNTCOND: rho_s=200 kg/m^3, k_s=0.12 W/(m K))
-        const float d_snow_m = swe / 200.0f;
-        const float lam_snow = fmaxf(0.6f, 1.0f / (1.0f / 7.0f + d_snow_m / 0.12f));
+        // Snowpack thermal insulation (compacted rho_s=250 kg/m^3, k_s=0.20 W/(m K); exposed canopy keeps 10 W/(m^2 K))
+        const float lam_snow_open = fmaxf(1.5f, 1.0f / (1.0f / 7.0f + d_snow_m / 0.20f));
+        const float lam_snow = (1.0f - f_high_veg) * lam_snow_open + f_high_veg * 10.0f;
         float lambda_sk = (1.0f - snow_cov) * lam_unstab + snow_cov * lam_snow;
 
-        const float f_sm = fminf(1.0f, fmaxf(0.05f, (ms0_f - th_wilt) / fmaxf(th_fc - th_wilt, 0.05f)));
+        // 4-layer HTESSEL root-zone moisture stress [0.07, 0.21, 0.72, 1.89 m]
+        const float wr[4] = {
+            0.24f - 0.05f * f_high_veg,
+            0.38f - 0.03f * f_high_veg,
+            0.31f + 0.04f * f_high_veg,
+            0.07f + 0.04f * f_high_veg
+        };
+        const float sm_denom = fmaxf(th_fc - th_wilt, 0.05f);
+        float w_root_eff[4];
+        float w_root_sum = 0.0f;
+        float f_sm_top = 0.05f;
+        float f_frz_top = 1.0f;
+        for (int m = 0; m < 4; ++m) {
+            const float ts_m = static_cast<float>(ts_soil[m]);
+            const float ms_m = static_cast<float>(ms_soil[m]);
+            const float f_sm_m = fminf(1.0f, fmaxf(0.05f, (ms_m - th_wilt) / sm_denom));
+            const float f_frz_m = (ts_m >= 273.15f) ? 1.0f
+                                : ((ts_m <= 270.15f) ? 0.15f : (0.15f + 0.85f * (ts_m - 270.15f) / 3.0f));
+            if (m == 0) {
+                f_sm_top = f_sm_m;
+                f_frz_top = f_frz_m;
+            }
+            w_root_eff[m] = wr[m] * f_sm_m * f_frz_m;
+            w_root_sum += w_root_eff[m];
+        }
+        const float f_sm_root = fminf(1.0f, fmaxf(0.05f, w_root_sum));
         const float f_rad = (0.55f * sw_in * 2.0f / 100.0f + 0.02f) / (0.55f * sw_in * 2.0f / 100.0f + 1.0f);
-        // Soil-water freezing suppression only below 273.15 K (ecLand vsurf_mod.F90)
-        const float f_frz = (ts0_f >= 273.15f) ? 1.0f
-                          : ((ts0_f <= 270.15f) ? 0.15f : (0.15f + 0.85f * (ts0_f - 270.15f) / 3.0f));
         // Jarvis (1976) cold-season stomatal dormancy for T < 288.15 K (leaves warm/heatwave regimes >= 288 K untouched)
         const float dt_cold = fmaxf(0.0f, 288.15f - fmaxf(t_a_at_sfc, 270.15f));
         const float f_temp = fmaxf(0.30f, 1.0f - 0.0025f * dt_cold * dt_cold);
-        const float r_canopy = 110.0f / fmaxf(f_sm * f_rad * f_temp * f_frz, 0.02f);
-        const float r_soil = 80.0f / fmaxf(f_sm * f_frz, 0.04f);
+        const float r_c_min = 60.0f * (1.0f - f_high_veg) + 80.0f * f_high_veg;
+        const float r_canopy = r_c_min / fmaxf(f_sm_root * f_rad * f_temp, 0.02f);
+        const float r_soil = 55.0f / fmaxf(f_sm_top * f_frz_top, 0.04f);
         // HTESSEL/Deardorff skin & canopy dew/interception reservoir [kg m^-2]
         const float w_can_max = fmaxf(0.15f, 0.20f * (0.5f + veg_v));
         float w_can = canopy_water ? fminf(w_can_max, fmaxf(0.0f, canopy_water[col])) : 0.0f;
         const float f_wet = fminf(1.0f, fmaxf(0.0f, w_can / w_can_max));
-        float beta_dry = f_sm * (1.0f - 0.5f * veg_v);
+        float beta_dry = veg_v * f_sm_root + (1.0f - veg_v) * f_sm_top;
+        float beta_veg_fin = 0.0f;
         float beta_nosnow = f_wet + (1.0f - f_wet) * beta_dry;
         float beta_ev = snow_cov + (1.0f - snow_cov) * beta_nosnow;
 
@@ -1271,6 +1302,7 @@ __global__ void nh_surface_and_lsm_kernel(
             const float g_exch = ch_v * wspd_eff;
             const float beta_veg = 1.0f / (1.0f + g_exch * r_canopy);
             const float beta_bare = 1.0f / (1.0f + g_exch * r_soil);
+            beta_veg_fin = beta_veg;
             beta_dry = veg_v * beta_veg + (1.0f - veg_v) * beta_bare;
             beta_nosnow = f_wet + (1.0f - f_wet) * beta_dry;
             beta_ev = snow_cov * 1.0f + (1.0f - snow_cov) * beta_nosnow;
@@ -1367,9 +1399,12 @@ __global__ void nh_surface_and_lsm_kernel(
         w_can -= can_overflow_kgm2;
         if (canopy_water) canopy_water[col] = fminf(w_can_max, fmaxf(0.0f, w_can));
 
+        const float frac_veg_ev = (beta_dry > 1e-6f) ? fminf(1.0f, fmaxf(0.0f, (veg_v * beta_veg_fin) / beta_dry)) : 0.0f;
         const double evap_soil_ms = fmax(0.0, static_cast<double>(evap_tot_kgm2 - evap_can_kgm2)) / (1000.0 * dt_s);
+        const double evap_bare_ms = (1.0 - static_cast<double>(frac_veg_ev)) * evap_soil_ms;
+        const double evap_trans_ms = static_cast<double>(frac_veg_ev) * evap_soil_ms;
         const double p_through_ms = fmax(0.0, static_cast<double>(p_liq_kgm2 - p_int_kgm2 + can_overflow_kgm2)) / (1000.0 * dt_s);
-        const double infil_ms = p_through_ms + static_cast<double>(melt_mass) / (1000.0 * dt_s) - evap_soil_ms;
+        const double infil_ms = p_through_ms + static_cast<double>(melt_mass) / (1000.0 * dt_s) - evap_bare_ms;
         double hyd_d[4], hyd_k[4];
         for (int m = 0; m < 4; ++m) {
             const double sr = fmin(1.0, fmax(0.05, ms_soil[m] / th_sat_d));
@@ -1390,6 +1425,10 @@ __global__ void nh_surface_and_lsm_kernel(
             d_m[m] = cap_m * ms_soil[m] + (k_up - k_dn);
         }
         d_m[0] += infil_ms;
+        const double w_norm = fmax(static_cast<double>(w_root_sum), 1e-9);
+        for (int m = 0; m < 4; ++m) {
+            d_m[m] -= evap_trans_ms * (static_cast<double>(w_root_eff[m]) / w_norm);
+        }
         solve_tridiag_4(a_m, b_m, c_m, d_m, ms_soil);
 
         for (int m = 0; m < 4; ++m) {
@@ -1481,8 +1520,10 @@ __global__ void nh_surface_and_lsm_kernel(
         const float th_sk = t_sk / pi_s;
 
         float q_sea_sat = 0.0f, wspd_coare = wspd_eff;
+        const float sea_ri_max = (pcfg.cy46_physics != 0) ? 1.5f : 1.0e6f;
+        const float sea_zol_max = (pcfg.cy46_physics != 0) ? 1.5f : 8.0f;
         solve_coare36(za, u_spd, t_a, th_a, qv_a, p_a, t_sk, th_sk, p_s, depth_v,
-                      ustar_v, z0m_v, z0h_v, zol_v, cm_v, ch_v, q_sea_sat, wspd_coare);
+                      ustar_v, z0m_v, z0h_v, zol_v, cm_v, ch_v, q_sea_sat, wspd_coare, sea_ri_max, sea_zol_max);
 
         wspd_drag = fmaxf(wspd_coare, 0.3f);
         const float g_exch = ch_v * wspd_drag;
@@ -1569,9 +1610,24 @@ __global__ void nh_surface_and_lsm_kernel(
     const float z_lim_tr302 = (zol_v > 0.0f) ? ((2.0f / PI_CONST_F) * atanf(0.3f * zol_v)) : 0.0f;
     const float w_2m = fminf(1.0f, fmaxf(0.0f, w_2m_raw * (1.0f - z_lim_tr302) + 0.75f * z_lim_tr302));
 
-    const float fm_num = fmaxf(0.1f, logf(z10_s / fmaxf(z0m_v, 1e-5f)) - psim_jimenez(zol_v * (z10_s / za_s)) + psim_jimenez(zol_v * z0m_v / za_s));
-    const float fm_den = fmaxf(0.5f, logf(za_s / fmaxf(z0m_v, 1e-5f)) - psim_jimenez(zol_v) + psim_jimenez(zol_v * z0m_v / za_s));
-    const float w_10m = fminf(1.0f, fmaxf(0.0f, fm_num / fm_den));
+    float w_10m;
+    if (lsm_v >= 0.5f && z0m_v > 0.03f) {
+        const float z_b = fmaxf(za, 40.0f);
+        const float zb_s = z_b + z0m_v;
+        const float fm_b_num = fmaxf(0.1f, logf(zb_s / fmaxf(z0m_v, 1e-5f)) - psim_jimenez(zol_v * (zb_s / za_s)) + psim_jimenez(zol_v * z0m_v / za_s));
+        const float fm_b_den = fmaxf(0.5f, logf(za_s / fmaxf(z0m_v, 1e-5f)) - psim_jimenez(zol_v) + psim_jimenez(zol_v * z0m_v / za_s));
+        const float u_b_over_ua = fminf(1.5f, fmaxf(0.5f, fm_b_num / fm_b_den));
+        constexpr float Z0_WMO = 0.03f;
+        const float z10_w = z_10 + Z0_WMO;
+        const float zb_w = z_b + Z0_WMO;
+        const float fm_w_num = fmaxf(0.1f, logf(z10_w / Z0_WMO) - psim_jimenez(zol_v * (z10_w / za_s)) + psim_jimenez(zol_v * Z0_WMO / za_s));
+        const float fm_w_den = fmaxf(0.5f, logf(zb_w / Z0_WMO) - psim_jimenez(zol_v * (zb_w / za_s)) + psim_jimenez(zol_v * Z0_WMO / za_s));
+        w_10m = fminf(1.0f, fmaxf(0.0f, u_b_over_ua * (fm_w_num / fm_w_den)));
+    } else {
+        const float fm_num = fmaxf(0.1f, logf(z10_s / fmaxf(z0m_v, 1e-5f)) - psim_jimenez(zol_v * (z10_s / za_s)) + psim_jimenez(zol_v * z0m_v / za_s));
+        const float fm_den = fmaxf(0.5f, logf(za_s / fmaxf(z0m_v, 1e-5f)) - psim_jimenez(zol_v) + psim_jimenez(zol_v * z0m_v / za_s));
+        w_10m = fminf(1.0f, fmaxf(0.0f, fm_num / fm_den));
+    }
 
     const float th_sk = t_sk_new / pi_s;
     const float th_2m = th_sk + w_2m * (th_a - th_sk);
@@ -2500,6 +2556,10 @@ __global__ void nh_microphysics_kernel(
                 if (q[1] > 1e-6f) {
                     const float e_sc = use_ice_t ? (0.45f * expf(-0.04f * dtemp)) : 1.0f;
                     sx2x[1][4] += 2.2f * e_sc * rho * q[4] * q[1] * rho_corr;
+                }
+                if (q[3] > 1e-7f) {
+                    const float eff_stick_si = expf(0.025f * (t_k - T_FREEZE_F));
+                    sx2x[3][4] += 4.0f * eff_stick_si * rho * q[4] * q[3] * rho_corr;
                 }
                 const float f_sdep = 4.0e-3f * (q[0] - qsi) / fmaxf(qsi, 1e-6f) * powf(rho * q[4], 0.6f);
                 if (q[0] > qsi) sx2x[0][4] += fmaxf(0.0f, fminf(f_sdep, (q[0] - qsi) / dt_f));
