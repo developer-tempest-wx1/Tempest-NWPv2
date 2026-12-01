@@ -616,6 +616,8 @@ def compute_synoptic_convective_2d(
     # Cold-start T+00 fallback: GPU surface kernel floors ustar >= 0.015 m/s once physics runs;
     # when ustar == 0 (uninitialized T+00), use neutral WMO open-terrain u* = kappa / ln(10/0.03) * wspd10.
     ustar = np.where(ustar_raw > 1e-6, ustar_raw, 0.0688 * wspd10)
+    # Prevent forest grid-cell u* double-counting WMO-exposed 10 m wind in Cy50r1 gust parameterization
+    ustar_gust = np.minimum(ustar, 1.50 * 0.0688 * np.maximum(wspd10, 0.5))
 
     # ECMWF IFS Cy48r1+ SPPGUST (Beljaars 1987; Panofsky et al. 1977; ZUGN=7.2, RUGNA/RUGNB=0.5/12, RPARZI=1000 m):
     # Singularity-free form: u_eff = (u*^3 + (0.5/12) * kappa * z_i * max(B_0, 0))^(1/3)
@@ -626,7 +628,7 @@ def compute_synoptic_convective_2d(
     buoy_flux = (GRAVITY_M_S2 / np.maximum(t2m, 180.0)) * (
         shf_sfc / (rho_sfc * CP_D) + 0.608 * t2m * lhf_sfc / (rho_sfc * _LV0)
     )
-    u_turb_eff = np.cbrt(ustar**3 + (0.5 / 12.0) * 0.4 * 1000.0 * np.maximum(buoy_flux, 0.0))
+    u_turb_eff = np.cbrt(ustar_gust**3 + (0.5 / 12.0) * 0.4 * 1000.0 * np.maximum(buoy_flux, 0.0))
 
     # Bechtold & Bidlot (2009) / IFS convective downdraft gust: active ONLY with precipitating convection
     # (eliminates spurious clear-sky CAPE gusts on sunny summer / heatwave afternoons).
@@ -672,9 +674,9 @@ def compute_synoptic_convective_2d(
     swc_g_m3 = 1000.0 * rho[0] * np.maximum(qs[0], 0.0)
     gwc_g_m3 = 1000.0 * rho[0] * np.maximum(qg[0], 0.0)
     beta_c = 144.7 * np.power(lwc_g_m3, 0.88)
-    beta_r = 2.24 * np.power(rwc_g_m3, 0.75)
+    beta_r = 5.0 * np.power(rwc_g_m3, 0.75)  # ECMWF IFS Cy50r1 Part IV Eq. 3.166
     beta_i = 163.9 * np.power(iwc_g_m3, 1.0)
-    beta_s = 10.4 * np.power(swc_g_m3, 0.78)
+    beta_s = 4.0 * np.power(swc_g_m3, 0.78)  # ECMWF IFS Cy50r1 Part IV Eq. 3.167
     beta_g = 1.12 * np.power(gwc_g_m3, 0.75)
     # Clark et al. (2008) continental European Kohler hygroscopic aerosol swelling (beta_dry=0.045 km^-1, exp=-2/3; haze alone stays > 2.6 km)
     beta_haze = 0.045 * np.power(1.0 - np.minimum(rh_frac, 0.992), -2.0 / 3.0)
@@ -690,10 +692,13 @@ def compute_synoptic_convective_2d(
     beta_fog2m = 144.7 * np.power(lwc_2m_g_m3, 0.88)
     beta_tot = np.maximum(beta_c + beta_fog2m + beta_r + beta_i + beta_s + beta_g + beta_haze + 0.015, 0.05992)
     vis_m = np.clip(2996.0 / beta_tot, 10.0, 50_000.0)
-    # Fog/mist-only visibility excludes falling precip (qr, qs, qg) and blowing-snowstorm ice crystals
+    # Fog/mist-only visibility excludes falling precip (qr, qs, qg), blowing-snowstorm ice,
+    # and blizzard supercooled cloud water masked as WMO falling snow rather than radiation fog
     ice_fog_mask = (t2m < 263.15) & (wspd10 < 3.0) & (qs[0] < 1.0e-5)
     beta_i_fog = np.where(ice_fog_mask, beta_i, 0.0)
-    beta_fog_only = np.maximum(beta_c + beta_fog2m + beta_i_fog + beta_haze + 0.015, 0.05992)
+    blizzard_snow_mask = (qs[0] > 1.5e-5) & (wspd10 > 4.0) & (t2m < 274.15)
+    beta_c_fog = np.where(blizzard_snow_mask, 0.0, beta_c + beta_fog2m)
+    beta_fog_only = np.maximum(beta_c_fog + beta_i_fog + beta_haze + 0.015, 0.05992)
     vis_fog_m = np.clip(2996.0 / beta_fog_only, 10.0, 50_000.0)
 
     # Yair et al. (2010) Lightning Potential Index [J kg^-1] over mixed-phase charging zone (-20..0 C)

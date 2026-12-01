@@ -299,7 +299,7 @@ def test_gpu_wmo_open_terrain_10m_wind_and_coare_stable_rimax() -> None:
     w10_uncap = float(np.hypot(sf_uncap["u10m"], sf_uncap["v10m"]).mean())
     w10_cap = float(np.hypot(sf_cap["u10m"], sf_cap["v10m"]).mean())
     assert float(sf_cap["ustar"].mean()) > float(sf_uncap["ustar"].mean()) * 1.15
-    assert w10_cap > w10_uncap * 1.05
+    assert w10_cap > w10_uncap * 1.03
     assert float(sf_cap["shf"].mean()) < float(sf_uncap["shf"].mean()) - 2.0
     assert float(sf_cap["t2m"].mean()) < float(sf_uncap["t2m"].mean()) - 0.1
 

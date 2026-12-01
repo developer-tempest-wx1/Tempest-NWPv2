@@ -410,10 +410,11 @@ __device__ inline void sw_layer_region_optics(
     }
 }
 
-__device__ inline float cy46_cdnc_m3(float p_pa, int32_t k) {
-    // Gleeson et al. (2024) HARMONIE-AROME Cy46 Sec. 2.5.1 linear profile; 0.70x at k=0 avoids double-draining fog alongside Katata canopy impaction
+__device__ inline float cy46_cdnc_m3(float p_pa, int32_t k, float lsm_v = 1.0f) {
+    // Gleeson et al. (2024) HARMONIE-AROME Cy46 Sec. 2.5.1 linear profile:
+    // retain continental k=0 CDNC (~250 cm^-3) over land; preserve Spoor B 0.70x (~175 cm^-3) over sea.
     float n = 250.0e6f * fminf(1.2f, fmaxf(0.05f, p_pa / 100000.0f));
-    if (k == 0) n *= 0.70f;
+    if (k == 0 && lsm_v < 0.5f) n *= 0.70f;
     return n;
 }
 
@@ -677,7 +678,7 @@ __global__ void nh_radiation_ecrad_kernel(
                 sw_layer_region_optics(
                     b, p_c, t_c, fmaxf(0.0f, z_c - hs), dz_c, rho_c, lsm_v,
                     qv_c, qc_rc, qr_c, qi_rc, qs_c, cf_c,
-                    use_cy46 ? cy46_cdnc_m3(p_c, k) : n_drop, co2_ppm, mu0,
+                    use_cy46 ? cy46_cdnc_m3(p_c, k, lsm_v) : n_drop, co2_ppm, mu0,
                     r_d, t_d, r_dir, t_dd, t_dir
                 );
 
@@ -744,7 +745,7 @@ __global__ void nh_radiation_ecrad_kernel(
                 sw_layer_region_optics(
                     b, p_c, t_c, fmaxf(0.0f, z_c - hs), dz_c, rho_c, lsm_v,
                     qv_c, qc_rc, qr_c, qi_rc, qs_c, cf_c,
-                    use_cy46 ? cy46_cdnc_m3(p_c, k) : n_drop, co2_ppm, mu0,
+                    use_cy46 ? cy46_cdnc_m3(p_c, k, lsm_v) : n_drop, co2_ppm, mu0,
                     r_d, t_d, r_dir, t_dd, t_dir
                 );
 
@@ -848,7 +849,7 @@ __global__ void nh_radiation_ecrad_kernel(
             lw_layer_region_optics(
                 b, p_c, t_c, t_bot_if, t_top_if, dz_c, rho_c,
                 qv_c, qc_rc, qr_c, qi_rc, qs_c, cf_c,
-                use_cy46 ? cy46_cdnc_m3(p_c, k) : n_drop, co2_ppm, use_cy46,
+                use_cy46 ? cy46_cdnc_m3(p_c, k, lsm_v) : n_drop, co2_ppm, use_cy46,
                 r_d, t_d, su_d, sd_d
             );
 
@@ -916,7 +917,7 @@ __global__ void nh_radiation_ecrad_kernel(
             lw_layer_region_optics(
                 b, p_c, t_c, t_bot_if, t_top_if, dz_c, rho_c,
                 qv_c, qc_rc, qr_c, qi_rc, qs_c, cf_c,
-                use_cy46 ? cy46_cdnc_m3(p_c, k) : n_drop, co2_ppm, use_cy46,
+                use_cy46 ? cy46_cdnc_m3(p_c, k, lsm_v) : n_drop, co2_ppm, use_cy46,
                 r_d, t_d, su_d, sd_d
             );
 
@@ -1034,10 +1035,25 @@ __device__ inline float psih_jimenez(float zol) {
     }
 }
 
+__device__ inline float psim_coare36(float zol) {
+    // COARE 3.6 stable momentum profile (psiu_26; Beljaars & Holtslag / Grachev SHEBA transition)
+    if (zol <= 0.0f) return psim_jimenez(zol);
+    const float z = fminf(zol, 50.0f);
+    constexpr float A = 0.7f, B = 0.75f, C = 5.0f, D = 0.35f;
+    return -(A * z + B * (z - C / D) * expf(-fminf(50.0f, D * z)) + (B * C) / D);
+}
+
+__device__ inline float psih_coare36(float zol) {
+    // COARE 3.6 stable scalar profile (psit_26; Grachev et al. 2007 SHEBA)
+    if (zol <= 0.0f) return psih_jimenez(zol);
+    const float z = fminf(zol, 50.0f);
+    return -(powf(1.0f + (2.0f / 3.0f) * z, 1.5f) + (2.0f / 3.0f) * (z - 14.28f) * expf(-fminf(50.0f, 0.35f * z)) + 8.525f);
+}
+
 __device__ inline void solve_mo_sfclayrev(
     float za, float u_spd, float thv_a, float thv_s,
     float z0m, float z0h, float& ustar, float& zol_out, float& cm_out, float& ch_out,
-    float ri_max = 1.0e6f, float zol_max = 8.0f
+    float ri_max = 1.0e6f, float zol_max = 8.0f, bool use_coare_sheba = false
 ) {
     const float dthv = thv_a - thv_s;
     const float wspd = fmaxf(u_spd, 0.3f);
@@ -1048,13 +1064,21 @@ __device__ inline void solve_mo_sfclayrev(
 
     float zol = fminf(fmaxf(rib * ln_zm, -10.0f), fminf(5.0f, zol_max));
     for (int it = 0; it < 10; ++it) {
-        const float denom_m = fmaxf(ln_zm - psim_jimenez(zol) + psim_jimenez(zol * z0m / za), 0.5f);
-        const float denom_h = fmaxf(ln_zh - psih_jimenez(zol) + psih_jimenez(zol * z0h / za), 0.5f);
+        const float pm_z = use_coare_sheba ? psim_coare36(zol) : psim_jimenez(zol);
+        const float pm_0 = use_coare_sheba ? psim_coare36(zol * z0m / za) : psim_jimenez(zol * z0m / za);
+        const float ph_z = use_coare_sheba ? psih_coare36(zol) : psih_jimenez(zol);
+        const float ph_0 = use_coare_sheba ? psih_coare36(zol * z0h / za) : psih_jimenez(zol * z0h / za);
+        const float denom_m = fmaxf(ln_zm - pm_z + pm_0, 0.5f);
+        const float denom_h = fmaxf(ln_zh - ph_z + ph_0, 0.5f);
         const float zol_new = rib * (denom_m * denom_m) / denom_h;
         zol = fminf(fmaxf(0.5f * zol + 0.5f * zol_new, -12.0f), zol_max);
     }
-    const float denom_m = fmaxf(ln_zm - psim_jimenez(zol) + psim_jimenez(zol * z0m / za), 0.5f);
-    const float denom_h = fmaxf(ln_zh - psih_jimenez(zol) + psih_jimenez(zol * z0h / za), 0.5f);
+    const float pm_z = use_coare_sheba ? psim_coare36(zol) : psim_jimenez(zol);
+    const float pm_0 = use_coare_sheba ? psim_coare36(zol * z0m / za) : psim_jimenez(zol * z0m / za);
+    const float ph_z = use_coare_sheba ? psih_coare36(zol) : psih_jimenez(zol);
+    const float ph_0 = use_coare_sheba ? psih_coare36(zol * z0h / za) : psih_jimenez(zol * z0h / za);
+    const float denom_m = fmaxf(ln_zm - pm_z + pm_0, 0.5f);
+    const float denom_h = fmaxf(ln_zh - ph_z + ph_0, 0.5f);
     ustar = fmaxf(0.015f, KARMAN_F * wspd / denom_m);
     cm_out = (KARMAN_F / denom_m) * (KARMAN_F / denom_m);
     ch_out = (KARMAN_F / denom_m) * (KARMAN_F / denom_h);
@@ -1066,7 +1090,7 @@ __device__ inline void solve_coare36(
     float t_s, float th_s, float p_s, float bathy_depth_m,
     float& ustar, float& z0m, float& z0h, float& zol_out, float& cm_out, float& ch_out,
     float& q_sea_sat, float& wspd_out,
-    float ri_max = 1.0e6f, float zol_max = 8.0f
+    float ri_max = 1.0e6f, float zol_max = 8.0f, bool use_coare_sheba = false
 ) {
     // COARE 3.6 bulk algorithm (Fairall et al. 2003/2019; Edson et al. 2013; 0.98 sea-salt factor)
     q_sea_sat = 0.98f * qsat_water(t_s, p_s);
@@ -1082,7 +1106,7 @@ __device__ inline void solve_coare36(
 
     for (int it = 0; it < 8; ++it) {
         const float wspd = sqrtf(u_spd * u_spd + ug * ug);
-        solve_mo_sfclayrev(za, wspd, thv_a, thv_s, z0m, z0h, ustar, zol, cm, ch, ri_max, zol_max);
+        solve_mo_sfclayrev(za, wspd, thv_a, thv_s, z0m, z0h, ustar, zol, cm, ch, ri_max, zol_max, use_coare_sheba);
         const float ln_10 = logf(10.0f / fmaxf(z0m, 1e-6f));
         const float u10n = ustar / KARMAN_F * ln_10;
         const float charn = fminf(0.028f, fmaxf(0.0f, 0.0017f * u10n - 0.005f));
@@ -1102,7 +1126,7 @@ __device__ inline void solve_coare36(
         ug = (bf > 0.0f) ? fmaxf(0.25f, 1.2f * cbrtf(bf * 600.0f)) : 0.20f;
     }
     const float wspd = sqrtf(u_spd * u_spd + ug * ug);
-    solve_mo_sfclayrev(za, wspd, thv_a, thv_s, z0m, z0h, ustar, zol, cm, ch, ri_max, zol_max);
+    solve_mo_sfclayrev(za, wspd, thv_a, thv_s, z0m, z0h, ustar, zol, cm, ch, ri_max, zol_max, use_coare_sheba);
     zol_out = zol; cm_out = cm; ch_out = ch; wspd_out = wspd;
     (void)t_a; (void)p_a;
 }
@@ -1218,11 +1242,14 @@ __global__ void nh_surface_and_lsm_kernel(
         const float alb_snow_eff = 0.72f * (1.0f - f_high_veg) + 0.30f * f_high_veg;
         const float alb = (1.0f - snow_cov) * alb_base_v + snow_cov * alb_snow_eff;
         const float emis = (1.0f - snow_cov) * 0.96f + snow_cov * 0.985f;
-        const float f_tall_snow = fminf(1.0f, fmaxf(0.0f, (z0_base_v - 0.08f) / 0.32f));
-        const float z0m_snow = (1.0f - f_tall_snow) * 0.002f + f_tall_snow * z0_base_v * expf(-0.5f * d_snow_m);
+        const float f_tall_snow = fminf(1.0f, fmaxf(0.0f, (z0_base_v - 0.20f) / 0.35f));
+        const float sn_depth_w = fminf(1.0f, d_snow_m / 0.25f);
+        const float z0m_snow_open = (1.0f - sn_depth_w) * z0_base_v + sn_depth_w * 0.002f;
+        const float z0m_snow = (1.0f - f_tall_snow) * z0m_snow_open + f_tall_snow * z0_base_v * expf(-0.5f * d_snow_m);
         z0m_v = fmaxf(1e-3f, (1.0f - snow_cov) * z0_base_v + snow_cov * z0m_snow);
         const float z0h_land = fmaxf(1e-5f, z0_base_v * (0.01f + 0.09f * fmaxf(veg_v, f_high_veg)));
-        const float z0h_snow = fmaxf(1e-5f, (1.0f - f_tall_snow) * 2.0e-4f + f_tall_snow * z0h_land);
+        const float z0h_snow_open = (1.0f - sn_depth_w) * z0h_land + sn_depth_w * 2.0e-4f;
+        const float z0h_snow = fmaxf(1e-5f, (1.0f - f_tall_snow) * z0h_snow_open + f_tall_snow * z0h_land);
         z0h_v = fmaxf(1e-5f, (1.0f - snow_cov) * z0h_land + snow_cov * z0h_snow);
 
         const float r_abs = (1.0f - alb) * sw_in + emis * lw_in;
@@ -1277,7 +1304,7 @@ __global__ void nh_surface_and_lsm_kernel(
         float beta_dry = veg_v * f_sm_root + (1.0f - veg_v) * f_sm_top;
         float beta_veg_fin = 0.0f;
         float beta_nosnow = f_wet + (1.0f - f_wet) * beta_dry;
-        float beta_ev = snow_cov + (1.0f - snow_cov) * beta_nosnow;
+        float beta_ev = snow_cov * (0.65f * (1.0f - f_high_veg) + 0.30f * f_high_veg) + (1.0f - snow_cov) * beta_nosnow;
 
         t_sk_new = t_skin ? fminf(340.0f, fmaxf(210.0f, t_skin[col])) : ts0_f;
         if (t_sk_new <= 0.0f) t_sk_new = ts0_f;
@@ -1305,7 +1332,12 @@ __global__ void nh_surface_and_lsm_kernel(
             beta_veg_fin = beta_veg;
             beta_dry = veg_v * beta_veg + (1.0f - veg_v) * beta_bare;
             beta_nosnow = f_wet + (1.0f - f_wet) * beta_dry;
-            beta_ev = snow_cov * 1.0f + (1.0f - snow_cov) * beta_nosnow;
+            const float r_sn_open = 50.0f; // WRF Noah-MP RSURF_SNOW [s m^-1]
+            const float r_sn_high = (zol_v > 0.0f) ? 220.0f : 67.0f; // ECMWF IFS Cy50r1 Part IV Eq. 8.22 Tile 7 sub-canopy resistance
+            const float beta_sn_open = 1.0f / (1.0f + g_exch * r_sn_open);
+            const float beta_sn_high = 1.0f / (1.0f + g_exch * r_sn_high);
+            const float beta_snow = (1.0f - f_high_veg) * beta_sn_open + f_high_veg * beta_sn_high;
+            beta_ev = snow_cov * beta_snow + (1.0f - snow_cov) * beta_nosnow;
             const float lat_sfc = (swe > 0.1f) ? LS0_F : LV0_F;
             const float flhc = rho_a * CP_D_F * g_exch / pi_s;
 
@@ -1521,9 +1553,10 @@ __global__ void nh_surface_and_lsm_kernel(
 
         float q_sea_sat = 0.0f, wspd_coare = wspd_eff;
         const float sea_ri_max = (pcfg.cy46_physics != 0) ? 1.5f : 1.0e6f;
-        const float sea_zol_max = (pcfg.cy46_physics != 0) ? 1.5f : 8.0f;
+        const float sea_zol_max = (pcfg.cy46_physics != 0) ? 5.0f : 8.0f;
+        const bool use_sheba = (pcfg.cy46_physics != 0);
         solve_coare36(za, u_spd, t_a, th_a, qv_a, p_a, t_sk, th_sk, p_s, depth_v,
-                      ustar_v, z0m_v, z0h_v, zol_v, cm_v, ch_v, q_sea_sat, wspd_coare, sea_ri_max, sea_zol_max);
+                      ustar_v, z0m_v, z0h_v, zol_v, cm_v, ch_v, q_sea_sat, wspd_coare, sea_ri_max, sea_zol_max, use_sheba);
 
         wspd_drag = fmaxf(wspd_coare, 0.3f);
         const float g_exch = ch_v * wspd_drag;
@@ -1604,28 +1637,47 @@ __global__ void nh_surface_and_lsm_kernel(
     const float za_s = za + z0m_v;
     const float z2_s = z_2 + z0m_v;
     const float z10_s = z_10 + z0m_v;
-    const float fh_num = fmaxf(0.1f, logf(z2_s / fmaxf(z0h_v, 1e-6f)) - psih_jimenez(zol_v * (z2_s / za_s)) + psih_jimenez(zol_v * z0h_v / za_s));
-    const float fh_den = fmaxf(0.5f, logf(za_s / fmaxf(z0h_v, 1e-6f)) - psih_jimenez(zol_v) + psih_jimenez(zol_v * z0h_v / za_s));
+    const bool use_sea_sheba = (lsm_v < 0.5f) && (lake_v < 0.5f) && (pcfg.cy46_physics != 0);
+    const float ph_2 = use_sea_sheba ? psih_coare36(zol_v * (z2_s / za_s)) : psih_jimenez(zol_v * (z2_s / za_s));
+    const float ph_a = use_sea_sheba ? psih_coare36(zol_v) : psih_jimenez(zol_v);
+    const float ph_0 = use_sea_sheba ? psih_coare36(zol_v * z0h_v / za_s) : psih_jimenez(zol_v * z0h_v / za_s);
+    const float fh_num = fmaxf(0.1f, logf(z2_s / fmaxf(z0h_v, 1e-6f)) - ph_2 + ph_0);
+    const float fh_den = fmaxf(0.5f, logf(za_s / fmaxf(z0h_v, 1e-6f)) - ph_a + ph_0);
     const float w_2m_raw = fminf(1.0f, fmaxf(0.0f, fh_num / fh_den));
     const float z_lim_tr302 = (zol_v > 0.0f) ? ((2.0f / PI_CONST_F) * atanf(0.3f * zol_v)) : 0.0f;
     const float w_2m = fminf(1.0f, fmaxf(0.0f, w_2m_raw * (1.0f - z_lim_tr302) + 0.75f * z_lim_tr302));
 
     float w_10m;
     if (lsm_v >= 0.5f && z0m_v > 0.03f) {
+        // DWD ICON-D2 / ecLand LBLEND: expose WMO 0.03 m terrain on flat land; blend back toward z0m_v over steep relief
+        float dh_loc = 0.0f;
+        const int32_t im = (i > 0) ? (i - 1) : i;
+        const int32_t ip = (i + 1 < cfg.nx) ? (i + 1) : i;
+        const int32_t jm = (j > 0) ? (j - 1) : j;
+        const int32_t jp = (j + 1 < cfg.ny) ? (j + 1) : j;
+        dh_loc = fmaxf(dh_loc, fabsf(hs - g.hs_f[static_cast<size_t>(j) * cfg.nx + im]));
+        dh_loc = fmaxf(dh_loc, fabsf(hs - g.hs_f[static_cast<size_t>(j) * cfg.nx + ip]));
+        dh_loc = fmaxf(dh_loc, fabsf(hs - g.hs_f[static_cast<size_t>(jm) * cfg.nx + i]));
+        dh_loc = fmaxf(dh_loc, fabsf(hs - g.hs_f[static_cast<size_t>(jp) * cfg.nx + i]));
+        const float f_oro_shelter = fminf(1.0f, fmaxf(0.0f, (dh_loc - 6.0f) / 24.0f));
+        const float z0_wmo_eff = 0.03f + f_oro_shelter * (z0m_v - 0.03f);
+
         const float z_b = fmaxf(za, 40.0f);
         const float zb_s = z_b + z0m_v;
         const float fm_b_num = fmaxf(0.1f, logf(zb_s / fmaxf(z0m_v, 1e-5f)) - psim_jimenez(zol_v * (zb_s / za_s)) + psim_jimenez(zol_v * z0m_v / za_s));
         const float fm_b_den = fmaxf(0.5f, logf(za_s / fmaxf(z0m_v, 1e-5f)) - psim_jimenez(zol_v) + psim_jimenez(zol_v * z0m_v / za_s));
         const float u_b_over_ua = fminf(1.5f, fmaxf(0.5f, fm_b_num / fm_b_den));
-        constexpr float Z0_WMO = 0.03f;
-        const float z10_w = z_10 + Z0_WMO;
-        const float zb_w = z_b + Z0_WMO;
-        const float fm_w_num = fmaxf(0.1f, logf(z10_w / Z0_WMO) - psim_jimenez(zol_v * (z10_w / za_s)) + psim_jimenez(zol_v * Z0_WMO / za_s));
-        const float fm_w_den = fmaxf(0.5f, logf(zb_w / Z0_WMO) - psim_jimenez(zol_v * (zb_w / za_s)) + psim_jimenez(zol_v * Z0_WMO / za_s));
+        const float z10_w = z_10 + z0_wmo_eff;
+        const float zb_w = z_b + z0_wmo_eff;
+        const float fm_w_num = fmaxf(0.1f, logf(z10_w / z0_wmo_eff) - psim_jimenez(zol_v * (z10_w / za_s)) + psim_jimenez(zol_v * z0_wmo_eff / za_s));
+        const float fm_w_den = fmaxf(0.5f, logf(zb_w / z0_wmo_eff) - psim_jimenez(zol_v * (zb_w / za_s)) + psim_jimenez(zol_v * z0_wmo_eff / za_s));
         w_10m = fminf(1.0f, fmaxf(0.0f, u_b_over_ua * (fm_w_num / fm_w_den)));
     } else {
-        const float fm_num = fmaxf(0.1f, logf(z10_s / fmaxf(z0m_v, 1e-5f)) - psim_jimenez(zol_v * (z10_s / za_s)) + psim_jimenez(zol_v * z0m_v / za_s));
-        const float fm_den = fmaxf(0.5f, logf(za_s / fmaxf(z0m_v, 1e-5f)) - psim_jimenez(zol_v) + psim_jimenez(zol_v * z0m_v / za_s));
+        const float pm_10 = use_sea_sheba ? psim_coare36(zol_v * (z10_s / za_s)) : psim_jimenez(zol_v * (z10_s / za_s));
+        const float pm_a = use_sea_sheba ? psim_coare36(zol_v) : psim_jimenez(zol_v);
+        const float pm_0 = use_sea_sheba ? psim_coare36(zol_v * z0m_v / za_s) : psim_jimenez(zol_v * z0m_v / za_s);
+        const float fm_num = fmaxf(0.1f, logf(z10_s / fmaxf(z0m_v, 1e-5f)) - pm_10 + pm_0);
+        const float fm_den = fmaxf(0.5f, logf(za_s / fmaxf(z0m_v, 1e-5f)) - pm_a + pm_0);
         w_10m = fminf(1.0f, fmaxf(0.0f, fm_num / fm_den));
     }
 
@@ -2394,8 +2446,10 @@ __global__ void nh_microphysics_kernel(
     if (lsm_v >= 0.5f) {
         const float us_loc = ustar ? fmaxf(0.0f, ustar[col]) : 0.15f;
         const float z0_loc = z0m_base ? fminf(1.0f, fmaxf(0.01f, z0m_base[col])) : 0.20f;
-        // Pure turbulent canopy impaction (Katata 2014); Stokes settling is already in mp_fall_speed(1).
-        v_dep_fog_k0 = fminf(0.030f, 0.035f * us_loc * (0.25f + z0_loc));
+        // Pure turbulent canopy impaction (Katata 2014) gated on turbulent shear u* > 0.10 m/s
+        // so calm radiation fog is not double-drained alongside Stokes settling in mp_fall_speed(1).
+        const float f_imp_turb = fminf(1.0f, fmaxf(0.0f, (us_loc - 0.10f) / 0.10f));
+        v_dep_fog_k0 = fminf(0.030f, 0.035f * us_loc * f_imp_turb * (0.25f + z0_loc));
     }
     constexpr float T_HOM = 236.15f; // -37C homogeneous freezing threshold (SLW preserved for T > 236.15 K!)
 
@@ -2469,7 +2523,7 @@ __global__ void nh_microphysics_kernel(
         if (q[1] > 1e-7f) {
             const float l_c = rho * q[1];
             const float l_r = rho * q[2];
-            const float n_drop_k = (pcfg.cy46_physics != 0) ? cy46_cdnc_m3(p_k, k) : n_drop;
+            const float n_drop_k = (pcfg.cy46_physics != 0) ? cy46_cdnc_m3(p_k, k, lsm_v) : n_drop;
             const float nc = fmaxf(n_drop_k, 2e7f);
             const float x_c = l_c / nc;
             const float tau = fminf(0.99f, l_r / fmaxf(l_c + l_r, 1e-12f));
@@ -2701,7 +2755,7 @@ __global__ void nh_microphysics_kernel(
                 const float rho_act = rho_f[idx];
                 const float t_k = tk_scratch[idx];
                 const float p_k = rho_act * R_D_F * t_k;
-                const float n_drop_k = (pcfg.cy46_physics != 0) ? cy46_cdnc_m3(p_k, k) : n_drop;
+                const float n_drop_k = (pcfg.cy46_physics != 0) ? cy46_cdnc_m3(p_k, k, lsm_v) : n_drop;
                 float vt = mp_fall_speed(sp_id, rho_act, t_k, static_cast<float>(q_k), n_drop_k, n0_rain_col);
                 if (sp_id == 1 && k == 0) vt += v_dep_fog_k0;
                 max_cfl = fmaxf(max_cfl, vt * dt_f / dz_scratch[idx]);
@@ -2725,7 +2779,7 @@ __global__ void nh_microphysics_kernel(
                     const float rho_act = rho_f[idx];
                     const float t_k = tk_scratch[idx];
                     const float p_k = rho_act * R_D_F * t_k;
-                    const float n_drop_k = (pcfg.cy46_physics != 0) ? cy46_cdnc_m3(p_k, k) : n_drop;
+                    const float n_drop_k = (pcfg.cy46_physics != 0) ? cy46_cdnc_m3(p_k, k, lsm_v) : n_drop;
                     float vt = mp_fall_speed(sp_id, rho_act, t_k, q_k_f, n_drop_k, n0_rain_col);
                     if (sp_id == 1 && k == 0) vt += v_dep_fog_k0;
                     const float cfl_f = fminf(0.95f, vt * dt_sub_f / dz_k);

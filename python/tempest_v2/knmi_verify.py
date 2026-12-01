@@ -75,6 +75,20 @@ _OFFSHORE_STATION_IDS = frozenset(
         "06321",
     }
 )
+# Offshore KNMI platform anemometer / thermometer deck heights [m MSL] (Borgers et al., 2024, WES Table A1)
+_KNMI_PLATFORM_HEIGHTS_M: Dict[str, Tuple[float, float]] = {
+    "06321": (29.0, 29.0),
+    "06320": (38.0, 23.0),
+    "06203": (51.0, 35.0),
+    "06252": (74.0, 35.0),
+    "06208": (60.0, 35.0),
+    "06212": (60.0, 35.0),
+    "06204": (45.0, 30.0),
+    "06207": (45.0, 30.0),
+    "06211": (45.0, 30.0),
+    "06206": (45.0, 30.0),
+    "06201": (45.0, 30.0),
+}
 _OFFSHORE_KEYWORDS = (
     "platform",
     "lichteiland",
@@ -794,6 +808,42 @@ def sample_wx1_at_stations(
 
         x_coords = np.asarray(ds.coords["x"].values, dtype=np.float64) if "x" in ds.coords else None
         y_coords = np.asarray(ds.coords["y"].values, dtype=np.float64) if "y" in ds.coords else None
+        plat_t_ref_2d: Optional[np.ndarray] = None
+        plat_ws_ref_2d: Optional[np.ndarray] = None
+        plat_z_ref_2d: Optional[np.ndarray] = None
+        plev_k = next((c for c in ("plev", "level") if c in ds.coords or c in ds.variables), None)
+        if (
+            plev_k is not None
+            and "t_pl" in ds
+            and "u_pl" in ds
+            and "v_pl" in ds
+            and ("gh_pl" in ds or "z_pl" in ds)
+        ):
+            plev_raw = np.asarray(ds[plev_k].values, dtype=np.float64)
+            plev_pa = plev_raw * 100.0 if (plev_raw.size > 0 and float(np.max(plev_raw)) < 2000.0) else plev_raw
+            if plev_pa.size > 0:
+                i1000 = int(np.argmin(np.abs(plev_pa - 100_000.0)))
+                if abs(float(plev_pa[i1000]) - 100_000.0) <= 2500.0:
+                    def _pl_slice(vname: str, kidx: int) -> np.ndarray:
+                        arr = np.asarray(ds[vname].values, dtype=np.float64)
+                        if arr.ndim == 4:
+                            arr = arr[0]
+                        return arr[kidx]
+                    z_src = "gh_pl" if "gh_pl" in ds else "z_pl"
+                    z_sc = 1.0 if z_src == "gh_pl" else (1.0 / 9.80665)
+                    t_r = _pl_slice("t_pl", i1000) - 273.15
+                    ws_r = np.hypot(_pl_slice("u_pl", i1000), _pl_slice("v_pl", i1000))
+                    z_r = _pl_slice(z_src, i1000) * z_sc
+                    i925 = int(np.argmin(np.abs(plev_pa - 92_500.0)))
+                    if i925 != i1000 and abs(float(plev_pa[i925]) - 92_500.0) <= 2500.0:
+                        use_925 = ~np.isfinite(z_r) | (z_r < 50.0)
+                        if np.any(use_925):
+                            t_r = np.where(use_925, _pl_slice("t_pl", i925) - 273.15, t_r)
+                            ws_r = np.where(use_925, np.hypot(_pl_slice("u_pl", i925), _pl_slice("v_pl", i925)), ws_r)
+                            z_r = np.where(use_925, _pl_slice(z_src, i925) * z_sc, z_r)
+                    plat_t_ref_2d = t_r
+                    plat_ws_ref_2d = ws_r
+                    plat_z_ref_2d = np.maximum(z_r, 50.0)
 
     ny, nx = lat2d.shape
     st_lats = np.array([float(s["lat"]) for s in stations], dtype=np.float64)
@@ -904,6 +954,30 @@ def sample_wx1_at_stations(
         ii = idx % nx
         sampled = {fk: arr[jj, ii] for fk, arr in fields_2d.items()}
 
+    def _sample_ref_at_station(k_idx: int, arr2d: np.ndarray) -> float:
+        if use_proj and x_coords is not None and y_coords is not None and nx >= 2 and ny >= 2:
+            x_v, y_v = float(sx[k_idx]), float(sy[k_idx])
+            if x_coords[0] <= x_coords[-1]:
+                i0 = int(np.clip(np.searchsorted(x_coords, x_v, side="right") - 1, 0, nx - 2))
+                i1 = i0 + 1
+                wx_l = float(np.clip((x_v - x_coords[i0]) / max(x_coords[i1] - x_coords[i0], 1e-12), 0.0, 1.0))
+            else:
+                i0 = i1 = int(np.argmin(np.abs(x_coords - x_v)))
+                wx_l = 0.0
+            if y_coords[0] <= y_coords[-1]:
+                j0 = int(np.clip(np.searchsorted(y_coords, y_v, side="right") - 1, 0, ny - 2))
+                j1 = j0 + 1
+                wy_l = float(np.clip((y_v - y_coords[j0]) / max(y_coords[j1] - y_coords[j0], 1e-12), 0.0, 1.0))
+            else:
+                j0 = j1 = int(np.argmin(np.abs(y_coords - y_v)))
+                wy_l = 0.0
+            return float(
+                (1.0 - wy_l) * ((1.0 - wx_l) * arr2d[j0, i0] + wx_l * arr2d[j0, i1])
+                + wy_l * ((1.0 - wx_l) * arr2d[j1, i0] + wx_l * arr2d[j1, i1])
+            )
+        flat_idx = int(np.argmin((lat2d - st_lats[k_idx]) ** 2 + (lon2d - st_lons[k_idx]) ** 2))
+        return float(arr2d[flat_idx // nx, flat_idx % nx])
+
     matched: List[Dict[str, Any]] = []
     for k, stn in enumerate(stations):
         if not bool(inside[k]):
@@ -916,6 +990,28 @@ def sample_wx1_at_stations(
             row[fk] = float(arr[k])
         row["mod_ws10_ms"] = mws
         row["mod_wd10_deg"] = mwd
+        sid_norm = _normalize_knmi_station_id(str(stn.get("station_id", "")))
+        if (
+            plat_t_ref_2d is not None
+            and plat_ws_ref_2d is not None
+            and plat_z_ref_2d is not None
+            and sid_norm in _KNMI_PLATFORM_HEIGHTS_M
+        ):
+            zw_m, zt_m = _KNMI_PLATFORM_HEIGHTS_M[sid_norm]
+            t_ref = _sample_ref_at_station(k, plat_t_ref_2d)
+            ws_ref = _sample_ref_at_station(k, plat_ws_ref_2d)
+            z_ref = max(_sample_ref_at_station(k, plat_z_ref_2d), 50.0)
+            mt2 = float(row.get("mod_t2m_c", float("nan")))
+            if math.isfinite(t_ref) and math.isfinite(mt2) and math.isfinite(z_ref):
+                wt_t = max(0.0, min(1.0, math.log(max(zt_m, 2.0) / 2.0) / max(math.log(z_ref / 2.0), 1e-3)))
+                row["mod_t_plat_c"] = mt2 + wt_t * (t_ref - mt2)
+            if math.isfinite(ws_ref) and math.isfinite(mws) and math.isfinite(z_ref):
+                wt_w = max(0.0, min(1.0, math.log(max(zw_m, 10.0) / 10.0) / max(math.log(z_ref / 10.0), 1e-3)))
+                ws_at_deck = mws + wt_w * (ws_ref - mws)
+                z0_nom = 2.0e-4
+                row["mod_ws_plat10_ms"] = ws_at_deck * math.log(10.0 / z0_nom) / math.log(max(zw_m, 10.5) / z0_nom)
+            row["platform_z_wind_m"] = float(zw_m)
+            row["platform_z_temp_m"] = float(zt_m)
         matched.append(row)
 
     rw = min(16, max(1, ny // 6), max(1, nx // 6))
@@ -2978,6 +3074,38 @@ def verify_run_against_knmi(
         if ak not in run_metadata:
             run_metadata[ak] = av
 
+    plat_rows = [
+        r
+        for r in indep_pairs_all
+        if _normalize_knmi_station_id(str(r.get("station_id", ""))) in _KNMI_PLATFORM_HEIGHTS_M
+        and (
+            math.isfinite(float(r.get("mod_t_plat_c", float("nan"))))
+            or math.isfinite(float(r.get("mod_ws_plat10_ms", float("nan"))))
+        )
+    ]
+    offshore_platform_height_diag: Optional[Dict[str, Any]] = None
+    if plat_rows:
+        offshore_platform_height_diag = {
+            "n_rows": len(plat_rows),
+            "stations": sorted({str(r["station_id"]) for r in plat_rows}),
+            "standard_t2m": compute_continuous_stats(
+                [r.get("mod_t2m_c", float("nan")) for r in plat_rows],
+                [r.get("t2m_c", float("nan")) for r in plat_rows],
+            ),
+            "height_matched_t_plat": compute_continuous_stats(
+                [r.get("mod_t_plat_c", float("nan")) for r in plat_rows],
+                [r.get("t2m_c", float("nan")) for r in plat_rows],
+            ),
+            "standard_ws10": compute_continuous_stats(
+                [r.get("mod_ws10_ms", float("nan")) for r in plat_rows],
+                [r.get("ws10_ms", float("nan")) for r in plat_rows],
+            ),
+            "height_matched_ws_plat10": compute_continuous_stats(
+                [r.get("mod_ws_plat10_ms", float("nan")) for r in plat_rows],
+                [r.get("ws10_ms", float("nan")) for r in plat_rows],
+            ),
+        }
+
     summary: Dict[str, Any] = {
         "domain_name": domain_name,
         "obs_source_requested": obs_source,
@@ -2992,6 +3120,7 @@ def verify_run_against_knmi(
         "overall_land": _summarize_matched_rows(all_pairs_land),
         "independent_all": _summarize_matched_rows(indep_pairs_all),
         "independent_land": _summarize_matched_rows(indep_pairs_land),
+        "offshore_platform_height_diag": offshore_platform_height_diag,
         "ifs_comparison": ifs_comparison,
         "era5_comparison": era5_comparison,
         "era5_upper_air": era5_upper_air,
