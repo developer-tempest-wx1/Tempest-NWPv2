@@ -56,6 +56,7 @@ from tempest_v2.runner import (  # noqa: E402
     run_domain_forecast,
     run_ecmwf_lbc_lam_pipeline,
     run_era5_hindcast_lam_pipeline,
+    run_nested_child_lam_pipeline,
     run_three_nest_pipeline,
     run_two_nest_pipeline,
 )
@@ -77,6 +78,7 @@ def main() -> None:
             "d2_to_d3",
             "lam_ecmwf_lbc",
             "lam_era5_hindcast",
+            "lam_nested",
             "lam_bnl_ns_de_2p5km",
             "lam_eu_5km",
             "d3",
@@ -91,7 +93,31 @@ def main() -> None:
         "--lam-domain",
         choices=list(LAM_DOMAIN_DEFAULT_DT_S),
         default="lam_bnl_ns_de_2p5km",
-        help="Target LAM domain for --mode lam_ecmwf_lbc",
+        help="Target LAM domain for --mode lam_ecmwf_lbc / lam_era5_hindcast / lam_nested",
+    )
+    parser.add_argument(
+        "--parent-run-dir",
+        type=Path,
+        default=None,
+        help="Completed parent run directory (with forecast_*.wx1) for --mode lam_nested",
+    )
+    parser.add_argument(
+        "--start-lead-hours",
+        type=float,
+        default=0.0,
+        help="Parent forecast lead hour [h] to start --mode lam_nested from (default: 0.0)",
+    )
+    parser.add_argument(
+        "--lam-center-lat",
+        type=float,
+        default=None,
+        help="Optional custom center latitude [deg N] to relocate sub-km / LAM domains",
+    )
+    parser.add_argument(
+        "--lam-center-lon",
+        type=float,
+        default=None,
+        help="Optional custom center longitude [deg E] to relocate sub-km / LAM domains",
     )
     parser.add_argument(
         "--lbc-resol",
@@ -130,7 +156,7 @@ def main() -> None:
         "--dt-lam",
         type=float,
         default=None,
-        help="LAM dynamics step [s] (default: auto 6s for 2.5km, 15s for 5km)",
+        help="LAM dynamics step [s] (default: auto 0.25s/0.5s/2s/6s/12s/15s by domain dx)",
     )
     parser.add_argument(
         "--d1-domain",
@@ -220,13 +246,17 @@ def main() -> None:
             from tempest_v2.download_all_observations import run_observation_ingest_pipeline
 
             args.obs_dir.mkdir(parents=True, exist_ok=True)
-            if args.mode == "lam_ecmwf_lbc":
-                radar_dom = args.lam_domain
+            if args.mode in ("lam_ecmwf_lbc", "lam_era5_hindcast", "lam_nested"):
+                radar_target_spec = get_domain_spec(
+                    args.lam_domain,
+                    nz=args.nz,
+                    center_lat_deg=args.lam_center_lat,
+                    center_lon_deg=args.lam_center_lon,
+                )
             elif args.mode in ("lam_bnl_ns_de_2p5km", "lam_eu_5km"):
-                radar_dom = args.mode
+                radar_target_spec = get_domain_spec(args.mode, nz=args.nz)
             else:
-                radar_dom = "d3"
-            radar_target_spec = get_domain_spec(radar_dom, nz=args.nz)
+                radar_target_spec = get_domain_spec("d3", nz=args.nz)
             obs_dir_eff, _ = run_observation_ingest_pipeline(
                 args.obs_dir,
                 da_hours=6.0,
@@ -247,8 +277,15 @@ def main() -> None:
 
     if args.mode == "lam_ecmwf_lbc":
         phys_lam = args.physics_every if "--physics-every" in sys.argv else None
+        lam_spec = get_domain_spec(
+            args.lam_domain,
+            nz=args.nz,
+            center_lat_deg=args.lam_center_lat,
+            center_lon_deg=args.lam_center_lon,
+        )
         summary = run_ecmwf_lbc_lam_pipeline(
             lam_domain=args.lam_domain,
+            lam_spec=lam_spec,
             forecast_hours=args.hours,
             nz=args.nz,
             init_time_utc=init_dt_arg,
@@ -305,9 +342,16 @@ def main() -> None:
             raise SystemExit("--init-time (ISO UTC, e.g. 2024-01-15T00:00Z) is required for --mode lam_era5_hindcast")
         phys_lam = args.physics_every if "--physics-every" in sys.argv else None
         lbc_int_h = args.lbc_interval_hours if "--lbc-interval-hours" in sys.argv else 1.0
+        lam_spec = get_domain_spec(
+            args.lam_domain,
+            nz=args.nz,
+            center_lat_deg=args.lam_center_lat,
+            center_lon_deg=args.lam_center_lon,
+        )
         summary = run_era5_hindcast_lam_pipeline(
             init_dt_arg,
             lam_domain=args.lam_domain,
+            lam_spec=lam_spec,
             forecast_hours=args.hours,
             nz=args.nz,
             era5_land_soil_path=args.era5_land_soil,
@@ -338,6 +382,62 @@ def main() -> None:
         printable = {
             "mode": "lam_era5_hindcast",
             "domain": args.lam_domain,
+            "run_dir": str(summary.get("run_dir")),
+            "elapsed_s": summary["lam"]["elapsed_s"],
+            "num_tiles": summary["lam"]["num_tiles"],
+            "outputs": [str(p) for p in summary["lam"]["output_paths"]],
+            "lbc": summary.get("lbc"),
+            "restart": str(summary["lam"].get("restart_path")) if summary["lam"].get("restart_path") else None,
+            "ocean_restart": str(summary["lam"].get("ocean_restart_path")) if summary["lam"].get("ocean_restart_path") else None,
+            "cycle_restart_paths": [str(p) for p in summary.get("cycle_restart_paths", [])],
+            "da": summary["da"],
+            "ensemble": summary.get("ensemble"),
+        }
+        print(json.dumps(printable, indent=2, default=str))
+        return
+
+    if args.mode == "lam_nested":
+        if args.parent_run_dir is None:
+            raise SystemExit("--parent-run-dir is required for --mode lam_nested")
+        phys_lam = args.physics_every if "--physics-every" in sys.argv else None
+        lam_spec = get_domain_spec(
+            args.lam_domain,
+            nz=args.nz,
+            center_lat_deg=args.lam_center_lat,
+            center_lon_deg=args.lam_center_lon,
+        )
+        summary = run_nested_child_lam_pipeline(
+            args.parent_run_dir,
+            lam_domain=args.lam_domain,
+            lam_spec=lam_spec,
+            forecast_hours=args.hours,
+            start_lead_hours=args.start_lead_hours,
+            nz=args.nz,
+            obs_dir=obs_dir_eff if args.enable_da else None,
+            outdir=args.outdir,
+            runs_root=args.runs_root,
+            cycle_restart_hours=cyc_rst_hours,
+            ensemble_members=args.ensemble_members,
+            ensemble_lead_hours=args.ensemble_hours,
+            ensemble_seed=args.ensemble_seed,
+            ecmwf_schedule=args.ecmwf,
+            enable_da=args.enable_da,
+            dt_s=args.dt_lam,
+            physics_every=phys_lam,
+            lbc_dir=args.lbc_dir,
+            enable_ocean_si3=use_ocean,
+            include_3d_diagnostics=include_3d_diag,
+            osisaf_wx1_path=args.osisaf_wx1,
+            show_progress=show_progress,
+            log_steps=log_steps,
+            mem_profile_every=args.mem_profile_every,
+            pbl_last=args.pbl_last,
+            cy46_physics=args.cy46_physics,
+        )
+        printable = {
+            "mode": "lam_nested",
+            "domain": lam_spec.name,
+            "parent_run_dir": str(args.parent_run_dir),
             "run_dir": str(summary.get("run_dir")),
             "elapsed_s": summary["lam"]["elapsed_s"],
             "num_tiles": summary["lam"]["num_tiles"],

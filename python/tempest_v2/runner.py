@@ -37,6 +37,9 @@ from tempest_v2.diagnostics import (
     compute_synoptic_convective_2d,
 )
 from tempest_v2.ic_builder import (
+    _empty_surface_state_for_spec,
+    _fill_nan_nearest,
+    _vertical_map_isobaric_to_klemp,
     aurora_wx1_to_ic,
     build_domain_static_fields,
     clear_cfgrib_cache,
@@ -48,17 +51,21 @@ from tempest_v2.ic_builder import (
 )
 from tempest_v2.ecmwf_lbc import ecmwf_grib_to_lbc_wx1, prepare_ecmwf_lbc_series
 from tempest_v2.ingest_era5 import (
+    _write_lbc_wx1_from_state,
     download_era5_land_soil_cds,
     era5_wx1_to_domain_state,
     prepare_era5_lbc_series,
 )
-from tempest_v2.lbc_manager import LBCInterpolator, export_child_lbc_step
+from tempest_v2.lbc_manager import LBCInterpolator, _compute_regrid_stencil, export_child_lbc_step
 from tempest_v2.ocean_si3_bridge import NemoSi3GPUSolver
 from tempest_v2.projection import (
+    GRAVITY_M_S2,
+    R_D,
     DomainSpec,
     LAM_DOMAIN_DEFAULT_DT_S,
     LAM_DOMAIN_DEFAULT_PHYSICS_EVERY,
     get_domain_spec,
+    resolve_lam_dt_physics,
 )
 from tempest_v2.verification import (
     compute_mslp_pa,
@@ -589,7 +596,7 @@ def run_domain_forecast(
             spec,
             eff_static,
             nz=int(ocean_nz),
-            ah_lap=max(50.0, min(1200.0, 0.015 * spec.dx_m)),
+            ah_lap=max(2.0, min(1200.0, 0.015 * spec.dx_m)),
         )
 
     use_spherical = bool(spec.is_spherical)
@@ -2085,8 +2092,12 @@ def run_era5_hindcast_lam_pipeline(
     """Run deterministic ARCO-ERA5 (+ optional ERA5-Land) hindcast LAM (0% AI / 0% ML)."""
     t0_pipe = time.perf_counter()
     lam_spec = lam_spec if lam_spec is not None else get_domain_spec(lam_domain, nz=nz)
-    dt_eff = float(dt_s) if dt_s is not None else float(LAM_DOMAIN_DEFAULT_DT_S.get(lam_spec.name, 6.0))
-    phys_eff = int(physics_every) if physics_every is not None else int(LAM_DOMAIN_DEFAULT_PHYSICS_EVERY.get(lam_spec.name, 5))
+    dt_eff, phys_eff = resolve_lam_dt_physics(
+        lam_spec,
+        base_domain=lam_domain,
+        dt_s=dt_s,
+        physics_every=physics_every,
+    )
 
     init_dt = (
         init_time_utc.astimezone(datetime.timezone.utc)
@@ -2239,8 +2250,12 @@ def run_ecmwf_lbc_lam_pipeline(
     """Run KNMI-style standalone LAM (100% Tempest physics/dynamics/DA/NEMO+SI3) with shifted ECMWF LBCs."""
     t0_pipe = time.perf_counter()
     lam_spec = lam_spec if lam_spec is not None else get_domain_spec(lam_domain, nz=nz)
-    dt_eff = float(dt_s) if dt_s is not None else float(LAM_DOMAIN_DEFAULT_DT_S.get(lam_spec.name, 6.0))
-    phys_eff = int(physics_every) if physics_every is not None else int(LAM_DOMAIN_DEFAULT_PHYSICS_EVERY.get(lam_spec.name, 5))
+    dt_eff, phys_eff = resolve_lam_dt_physics(
+        lam_spec,
+        base_domain=lam_domain,
+        dt_s=dt_s,
+        physics_every=physics_every,
+    )
 
     logger.info(
         "=== Tempest-NWP v2 Pipeline [LAM + ECMWF LBC: %s] | nz=%d | hours=%.2fh | dt=%.1fs | phys_every=%d | ocean_si3=%s ===",
@@ -2409,4 +2424,573 @@ def run_ecmwf_lbc_lam_pipeline(
         mem_profile_every=mem_profile_every,
         pbl_last=pbl_last,
         cy46_physics=cy46_physics,
+    )
+
+
+def _parse_relocated_domain_name(dom_name: str) -> Tuple[str, Optional[float], Optional[float]]:
+    parts = str(dom_name).strip().rsplit("_", 2)
+    if len(parts) == 3 and len(parts[1]) >= 2 and len(parts[2]) >= 2:
+        ns, ew = parts[1][-1], parts[2][-1]
+        if ns in ("N", "S") and ew in ("E", "W"):
+            try:
+                clat = float(parts[1][:-1].replace("p", ".")) * (1.0 if ns == "N" else -1.0)
+                clon = float(parts[2][:-1].replace("p", ".")) * (1.0 if ew == "E" else -1.0)
+                return parts[0], clat, clon
+            except ValueError:
+                pass
+    return str(dom_name), None, None
+
+
+def _resolve_parent_spec_from_wx1(
+    ds: xr.Dataset,
+    manifest_domain: Optional[str],
+    ny_p: int,
+    nx_p: int,
+) -> Optional[DomainSpec]:
+    raw_dom = str(ds.attrs.get("domain_name") or manifest_domain or "").strip()
+    if not raw_dom:
+        return None
+    spec_p: Optional[DomainSpec] = None
+    try:
+        spec_p = get_domain_spec(raw_dom, nz=16)
+    except ValueError:
+        base, clat, clon = _parse_relocated_domain_name(raw_dom)
+        if clat is not None and clon is not None:
+            try:
+                spec_p = get_domain_spec(base, nz=16, center_lat_deg=clat, center_lon_deg=clon)
+            except ValueError:
+                spec_p = None
+    if spec_p is None or not spec_p.is_projected or spec_p.ny != ny_p or spec_p.nx != nx_p:
+        return None
+    if "x" in ds.coords and "y" in ds.coords:
+        x_ds = np.asarray(ds.coords["x"].values, dtype=np.float64)
+        y_ds = np.asarray(ds.coords["y"].values, dtype=np.float64)
+        if len(x_ds) == nx_p and len(y_ds) == ny_p:
+            if abs(float(x_ds[0]) - float(spec_p.x_m[0])) > 100.0 or abs(float(y_ds[0]) - float(spec_p.y_m[0])) > 100.0:
+                return None
+    return spec_p
+
+
+def _discover_parent_forecast_wx1(
+    parent_run_dir: Path | str,
+    start_lead_hours: float,
+    forecast_hours: float,
+) -> Tuple[List[Tuple[float, Path]], Dict[str, Any]]:
+    pdir = Path(parent_run_dir)
+    if not pdir.exists():
+        raise FileNotFoundError(f"Parent run directory does not exist: {pdir}")
+
+    manifest_meta: Dict[str, Any] = {}
+    candidate_lists: List[List[Path]] = []
+    mf_path = pdir / "manifest.json"
+    if mf_path.is_file():
+        manifest_meta = json.loads(mf_path.read_text(encoding="utf-8"))
+        for key in ("lam", "d3", "d2"):
+            blk = manifest_meta.get(key)
+            if isinstance(blk, dict) and blk.get("output_paths"):
+                resolved = []
+                for raw_p in blk["output_paths"]:
+                    cand = Path(raw_p)
+                    if not cand.is_file():
+                        cand = pdir / cand.name if (pdir / cand.name).is_file() else (pdir / key / cand.name)
+                    if cand.is_file():
+                        resolved.append(cand)
+                if resolved:
+                    candidate_lists.append(sorted(resolved))
+
+    for sub in (pdir / "d3", pdir / "d2", pdir / "d3_wx1", pdir, *sorted(pdir.glob("*_wx1"))):
+        if sub.is_dir():
+            hits = sorted(sub.glob("forecast_*_T+*h.wx1"))
+            if hits:
+                candidate_lists.append(hits)
+
+    if not candidate_lists:
+        raise FileNotFoundError(f"No parent forecast_*_T+*h.wx1 files found under {pdir}")
+
+    chosen_files = max(candidate_lists, key=len)
+    cf_map = _extract_cf_map(chosen_files)
+    if not cf_map:
+        raise FileNotFoundError(f"Could not parse T+<lead>h from parent WX-1 files in {pdir}")
+
+    t_start = float(start_lead_hours)
+    t_end = t_start + float(forecast_hours)
+    sel = [(hr, path) for hr, path in sorted(cf_map.items()) if (t_start - 1e-6) <= hr <= (t_end + 1e-6)]
+    if not sel:
+        raise ValueError(
+            f"Parent run {pdir} has leads {sorted(cf_map)}, none covering requested [{t_start:.2f}, {t_end:.2f}]h"
+        )
+    if abs(sel[0][0] - t_start) > 0.5:
+        raise ValueError(
+            f"Parent run {pdir} earliest lead in window is T+{sel[0][0]:.2f}h, expected near --start-lead-hours={t_start:.2f}h"
+        )
+    return sel, manifest_meta
+
+
+def _build_parent_regridder(
+    ds: xr.Dataset,
+    child_spec: DomainSpec,
+    manifest_domain: Optional[str] = None,
+):
+    if "lat" not in ds or "lon" not in ds:
+        raise ValueError("Parent forecast WX-1 must contain 2D 'lat' and 'lon' arrays")
+    lat_p = np.asarray(ds["lat"].values, dtype=np.float64)
+    lon_p = ((np.asarray(ds["lon"].values, dtype=np.float64) + 180.0) % 360.0) - 180.0
+    if lat_p.ndim != 2 or lon_p.shape != lat_p.shape:
+        raise ValueError(f"Unexpected parent lat/lon shapes: {lat_p.shape}, {lon_p.shape}")
+
+    c_lat = np.asarray(child_spec.lat2d, dtype=np.float64)
+    c_lon = ((np.asarray(child_spec.lon2d, dtype=np.float64) + 180.0) % 360.0) - 180.0
+    p_lat_min, p_lat_max = float(np.nanmin(lat_p)), float(np.nanmax(lat_p))
+    p_lon_min, p_lon_max = float(np.nanmin(lon_p)), float(np.nanmax(lon_p))
+    c_lat_min, c_lat_max = float(np.nanmin(c_lat)), float(np.nanmax(c_lat))
+    c_lon_min, c_lon_max = float(np.nanmin(c_lon)), float(np.nanmax(c_lon))
+    if (
+        c_lat_min < p_lat_min - 1e-3
+        or c_lat_max > p_lat_max + 1e-3
+        or c_lon_min < p_lon_min - 1e-3
+        or c_lon_max > p_lon_max + 1e-3
+    ):
+        raise ValueError(
+            f"Child domain '{child_spec.name}' (lat [{c_lat_min:.3f}, {c_lat_max:.3f}], "
+            f"lon [{c_lon_min:.3f}, {c_lon_max:.3f}]) lies outside parent bbox "
+            f"(lat [{p_lat_min:.3f}, {p_lat_max:.3f}], lon [{p_lon_min:.3f}, {p_lon_max:.3f}])"
+        )
+
+    ny_p, nx_p = lat_p.shape
+    spec_p = _resolve_parent_spec_from_wx1(ds, manifest_domain, ny_p, nx_p)
+    if spec_p is not None:
+        j0, j1, i0, i1, wy, wx = _compute_regrid_stencil(spec_p, child_spec)
+        w00 = ((1.0 - wy) * (1.0 - wx)).astype(np.float64)
+        w01 = ((1.0 - wy) * wx).astype(np.float64)
+        w10 = (wy * (1.0 - wx)).astype(np.float64)
+        w11 = (wy * wx).astype(np.float64)
+
+        def _regrid_arr(arr: np.ndarray) -> np.ndarray:
+            a = np.asarray(arr, dtype=np.float64)
+            if a.ndim == 2:
+                return w00 * a[j0, i0] + w01 * a[j0, i1] + w10 * a[j1, i0] + w11 * a[j1, i1]
+            return (
+                w00[None, :, :] * a[:, j0, i0]
+                + w01[None, :, :] * a[:, j0, i1]
+                + w10[None, :, :] * a[:, j1, i0]
+                + w11[None, :, :] * a[:, j1, i1]
+            )
+
+        return _regrid_arr
+
+    from scipy.spatial import cKDTree
+
+    lat0_r = math.radians(float(np.nanmean(lat_p)))
+    m_lat = 111_195.0
+    m_lon = 111_195.0 * max(0.2, math.cos(lat0_r))
+    src_pts = np.column_stack([(lat_p * m_lat).ravel(), (lon_p * m_lon).ravel()])
+    tgt_pts = np.column_stack([(c_lat * m_lat).ravel(), (c_lon * m_lon).ravel()])
+    k_nn = min(4, src_pts.shape[0])
+    dists, idxs = cKDTree(src_pts).query(tgt_pts, k=k_nn)
+    if k_nn == 1:
+        dists = dists[:, None]
+        idxs = idxs[:, None]
+    w_raw = 1.0 / np.maximum(dists * dists, 1.0)
+    exact = dists[:, 0] < 1.0
+    w_raw[exact] = 0.0
+    w_raw[exact, 0] = 1.0
+    w_idw = (w_raw / np.sum(w_raw, axis=1, keepdims=True)).astype(np.float64)
+    ny_c, nx_c = int(child_spec.ny), int(child_spec.nx)
+
+    def _regrid_idw(arr: np.ndarray) -> np.ndarray:
+        a = np.asarray(arr, dtype=np.float64)
+        if a.ndim == 2:
+            vals = a.ravel()[idxs]
+            return np.sum(w_idw * vals, axis=1).reshape(ny_c, nx_c)
+        nk = a.shape[0]
+        vals = a.reshape(nk, -1)[:, idxs]
+        return np.sum(w_idw[None, :, :] * vals, axis=2).reshape(nk, ny_c, nx_c)
+
+    return _regrid_idw
+
+
+def _parent_wx1_file_to_child_state(
+    wx1_path: Path,
+    child_spec: DomainSpec,
+    child_hs_m: np.ndarray,
+    regrid_fn,
+    *,
+    need_surface: bool = False,
+    child_static: Optional[Dict[str, np.ndarray]] = None,
+    theta_sfc_ref: float = 288.15,
+    p_sfc_ref: float = 101_325.0,
+    n_ref_hz: float = 0.01,
+) -> Tuple[Dict[str, np.ndarray], np.ndarray, Optional[Dict[str, np.ndarray]], datetime.datetime]:
+    with wx1.open_dataset(wx1_path) as ds:
+        raw_v = ds.attrs.get("valid_time_utc")
+        if raw_v:
+            valid_dt = datetime.datetime.fromisoformat(str(raw_v).replace("Z", "+00:00"))
+        elif "time" in ds.coords and ds["time"].size > 0:
+            sec = int(np.asarray(ds["time"].values[0], dtype="datetime64[s]").astype(np.int64))
+            valid_dt = datetime.datetime.fromtimestamp(sec, tz=datetime.timezone.utc)
+        else:
+            valid_dt = datetime.datetime.now(datetime.timezone.utc).replace(minute=0, second=0, microsecond=0)
+        if valid_dt.tzinfo is None:
+            valid_dt = valid_dt.replace(tzinfo=datetime.timezone.utc)
+        else:
+            valid_dt = valid_dt.astimezone(datetime.timezone.utc)
+
+        plev_k = next((c for c in ("plev", "level") if c in ds.coords or c in ds.variables), None)
+        if plev_k is None or not all(k in ds for k in ("t_pl", "q_pl", "u_pl", "v_pl")):
+            raise ValueError(f"Parent forecast WX-1 {wx1_path} missing pressure-level fields (plev, t_pl, q_pl, u_pl, v_pl)")
+        z_key = "gh_pl" if "gh_pl" in ds else ("z_pl" if "z_pl" in ds else None)
+        if z_key is None:
+            raise ValueError(f"Parent forecast WX-1 {wx1_path} missing 'gh_pl'/'z_pl'")
+
+        p_raw = np.asarray(ds[plev_k].values, dtype=np.float64)
+        p_levels_pa = p_raw * 100.0 if (p_raw.size > 0 and float(np.max(p_raw)) < 2000.0) else p_raw
+
+        def _get_arr(name: str) -> np.ndarray:
+            arr = np.asarray(ds[name].values, dtype=np.float64)
+            while arr.ndim > 3:
+                arr = arr[0]
+            return arr
+
+        def _get_2d(name: str) -> Optional[np.ndarray]:
+            if name not in ds:
+                return None
+            arr = np.asarray(ds[name].values, dtype=np.float64)
+            while arr.ndim > 2:
+                arr = arr[0]
+            return arr
+
+        z_src = _get_arr(z_key) * (1.0 if z_key == "gh_pl" else (1.0 / GRAVITY_M_S2))
+        t_h = regrid_fn(_get_arr("t_pl"))
+        q_h = np.clip(regrid_fn(_get_arr("q_pl")), 1e-7, 0.04)
+        u_geo_h = regrid_fn(_get_arr("u_pl"))
+        v_geo_h = regrid_fn(_get_arr("v_pl"))
+        z_h = regrid_fn(z_src)
+        for a_chk, fb in ((t_h, 260.0), (z_h, 0.0), (u_geo_h, 0.0), (v_geo_h, 0.0), (q_h, 1e-5)):
+            if np.any(~np.isfinite(a_chk)):
+                for k_i in range(a_chk.shape[0]):
+                    a_chk[k_i] = _fill_nan_nearest(a_chk[k_i], fb)
+
+        t2m_raw = _get_2d("t2m")
+        q2m_raw = _get_2d("q2m")
+        u10_raw = _get_2d("u10m_geo")
+        v10_raw = _get_2d("v10m_geo")
+        ps_raw = _get_2d("ps")
+        mslp_raw = _get_2d("mslp")
+
+        t2m_h = regrid_fn(t2m_raw) if t2m_raw is not None else None
+        q2m_h = regrid_fn(q2m_raw) if q2m_raw is not None else None
+        u10_geo_h = regrid_fn(u10_raw) if u10_raw is not None else None
+        v10_geo_h = regrid_fn(v10_raw) if v10_raw is not None else None
+
+        hs = np.asarray(child_hs_m, dtype=np.float64)
+        if mslp_raw is not None:
+            mslp_h = np.clip(regrid_fn(mslp_raw), 85_000.0, 108_000.0)
+            t_sfc_ref = np.maximum(t2m_h if t2m_h is not None else t_h[0], 200.0)
+            ps_child = mslp_h * np.exp(-(GRAVITY_M_S2 * hs) / (R_D * t_sfc_ref))
+        elif ps_raw is not None:
+            ps_child = np.clip(regrid_fn(ps_raw), 30_000.0, 108_000.0)
+        else:
+            ps_child = np.full((child_spec.ny, child_spec.nx), 101_325.0, dtype=np.float64)
+
+        state_3d = _vertical_map_isobaric_to_klemp(
+            child_spec,
+            hs,
+            p_levels_pa,
+            z_h,
+            t_h,
+            u_geo_h,
+            v_geo_h,
+            q_h,
+            ps_child,
+            theta_sfc_ref=theta_sfc_ref,
+            p_sfc_ref=p_sfc_ref,
+            n_ref_hz=n_ref_hz,
+            t2m_h=t2m_h,
+            q2m_h=q2m_h,
+            u10_geo_h=u10_geo_h,
+            v10_geo_h=v10_geo_h,
+        )
+
+        surf_out: Optional[Dict[str, np.ndarray]] = None
+        if need_surface:
+            surf_out = _empty_surface_state_for_spec(child_spec)
+            for sname, fb, lo, hi in (
+                ("t2m", 285.0, 200.0, 335.0),
+                ("q2m", 0.005, 1e-7, 0.04),
+                ("t_skin", 285.0, 200.0, 340.0),
+                ("sst_bulk", 285.0, 271.15, 310.0),
+                ("snow_swe", 0.0, 0.0, 2000.0),
+                ("snow_temp", 273.15, 200.0, 273.15),
+                ("snow_rho", 150.0, 50.0, 600.0),
+                ("snow_albedo", 0.75, 0.30, 0.90),
+                ("canopy_water", 0.0, 0.0, 5.0),
+                ("dt_cool", 0.0, -3.0, 3.0),
+                ("dt_warm", 0.0, -5.0, 8.0),
+                ("lake_tml", 283.0, 273.15, 310.0),
+                ("lake_tbot", 277.15, 273.15, 305.0),
+                ("lake_hmld", 4.0, 0.2, 50.0),
+                ("lake_hice", 0.0, 0.0, 3.0),
+                ("sea_ice_frac", 0.0, 0.0, 1.0),
+                ("sea_ice_thick", 0.0, 0.0, 5.0),
+                ("sea_ice_tsfc", 271.35, 210.0, 273.15),
+                ("sea_ice_albedo", 0.066, 0.04, 0.85),
+            ):
+                arr2 = _get_2d(sname)
+                if arr2 is not None:
+                    arr_r = regrid_fn(_fill_nan_nearest(arr2, fb))
+                    surf_out[sname] = np.clip(arr_r, lo, hi).astype(np.float32)
+
+            if u10_geo_h is not None and v10_geo_h is not None:
+                if child_spec.is_projected and child_spec.projection is not None:
+                    u10_g, v10_g = child_spec.projection.geo_to_grid_wind(u10_geo_h, v10_geo_h, child_spec.lon2d)
+                else:
+                    u10_g, v10_g = u10_geo_h, v10_geo_h
+                surf_out["u10m"] = np.clip(u10_g, -100.0, 100.0).astype(np.float32)
+                surf_out["v10m"] = np.clip(v10_g, -100.0, 100.0).astype(np.float32)
+
+            for soil_k, lo, hi in (("soil_t", 210.0, 340.0), ("soil_m", 0.02, 0.77)):
+                if soil_k in ds:
+                    arr_s = np.asarray(ds[soil_k].values, dtype=np.float64)
+                    while arr_s.ndim > 3:
+                        arr_s = arr_s[0]
+                    if arr_s.ndim == 3 and arr_s.shape[0] >= 4:
+                        surf_out[soil_k] = np.clip(regrid_fn(arr_s[:4]), lo, hi).astype(np.float32)
+
+            if child_static is not None and "lsm" in child_static:
+                lsm_c = np.asarray(child_static["lsm"], dtype=np.float64) >= 0.5
+                lake_c = np.asarray(child_static.get("lake_mask", 0.0), dtype=np.float64) >= 0.5
+                ocean_c = (~lsm_c) & (~lake_c)
+                surf_out["t_skin"] = np.where(ocean_c, surf_out["sst_bulk"], surf_out["t_skin"]).astype(np.float32)
+                surf_out["snow_swe"] = np.where(lsm_c, surf_out["snow_swe"], 0.0).astype(np.float32)
+
+            # Warm hydrometeor spinup mapping if parent forecast has cloud/precip on pressure levels
+            z_p_asc = z_h[::-1] if z_h[-1, 0, 0] < z_h[0, 0, 0] else z_h
+            flip_z = z_h[-1, 0, 0] < z_h[0, 0, 0]
+            _, z_cs, _ = child_spec.vertical.heights_3d(hs)
+            nlev_p = z_p_asc.shape[0]
+            ncol_c = child_spec.ny * child_spec.nx
+            zp_2d = z_p_asc.reshape(nlev_p, ncol_c)
+            zc_2d = z_cs.reshape(child_spec.nz, ncol_c)
+            k_hi = np.clip(np.sum(zp_2d[:, None, :] < zc_2d[None, :, :], axis=0), 1, max(1, nlev_p - 1))
+            k_lo = np.maximum(0, k_hi - 1)
+            c_idx = np.arange(ncol_c)[None, :]
+            wt_v = np.clip((zc_2d - zp_2d[k_lo, c_idx]) / np.maximum(zp_2d[k_hi, c_idx] - zp_2d[k_lo, c_idx], 1e-3), 0.0, 1.0)
+            for sp in ("qc", "qr", "qi", "qs", "qg"):
+                pl_name = f"{sp}_pl"
+                if pl_name in ds:
+                    raw_sp = _get_arr(pl_name)
+                    if float(np.nanmax(raw_sp)) > 1e-7:
+                        sp_h = np.maximum(0.0, regrid_fn(raw_sp))
+                        if flip_z:
+                            sp_h = sp_h[::-1]
+                        sp_2d = sp_h.reshape(nlev_p, ncol_c)
+                        state_3d[sp] = np.maximum(
+                            0.0,
+                            ((1.0 - wt_v) * sp_2d[k_lo, c_idx] + wt_v * sp_2d[k_hi, c_idx]).reshape(
+                                child_spec.nz, child_spec.ny, child_spec.nx
+                            ),
+                        ).astype(np.float32)
+
+    return state_3d, ps_child.astype(np.float32), surf_out, valid_dt
+
+
+def prepare_parent_wx1_ic_and_lbc(
+    parent_run_dir: Path | str,
+    child_spec: DomainSpec,
+    child_hs_m: np.ndarray,
+    child_static: Dict[str, np.ndarray],
+    lbc_dir: Path | str,
+    *,
+    forecast_hours: float,
+    start_lead_hours: float = 0.0,
+    rim_width: int = 16,
+    theta_sfc_ref: float = 288.15,
+    p_sfc_ref: float = 101_325.0,
+    n_ref_hz: float = 0.01,
+) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray], datetime.datetime, Dict[str, Any]]:
+    """Build balanced child IC & rim-packed WX-1 LBCs directly from any completed parent run's .wx1 forecasts."""
+    sel, manifest_meta = _discover_parent_forecast_wx1(
+        parent_run_dir,
+        start_lead_hours=start_lead_hours,
+        forecast_hours=forecast_hours,
+    )
+    eff_lbc_dir = Path(lbc_dir)
+    eff_lbc_dir.mkdir(parents=True, exist_ok=True)
+    parent_dom = manifest_meta.get("domain")
+
+    with wx1.open_dataset(sel[0][1]) as ds0:
+        if not parent_dom:
+            parent_dom = ds0.attrs.get("domain_name")
+        regrid_fn = _build_parent_regridder(ds0, child_spec, manifest_domain=parent_dom)
+
+    ic_state: Optional[Dict[str, np.ndarray]] = None
+    ic_surf: Optional[Dict[str, np.ndarray]] = None
+    init_dt: Optional[datetime.datetime] = None
+    valid_times: List[str] = []
+    lbc_paths: List[Path] = []
+    lead0 = float(sel[0][0])
+
+    for step_idx, (lead_h, wx_p) in enumerate(sel):
+        sim_sec = max(0.0, (float(lead_h) - lead0) * 3600.0)
+        st_step, ps_step, sf_step, v_dt = _parent_wx1_file_to_child_state(
+            wx_p,
+            child_spec,
+            child_hs_m,
+            regrid_fn,
+            need_surface=(step_idx == 0),
+            child_static=child_static,
+            theta_sfc_ref=theta_sfc_ref,
+            p_sfc_ref=p_sfc_ref,
+            n_ref_hz=n_ref_hz,
+        )
+        if step_idx == 0:
+            ic_state = st_step
+            ic_surf = sf_step
+            init_dt = v_dt
+        lp = _write_lbc_wx1_from_state(
+            st_step,
+            ps_step,
+            child_spec,
+            eff_lbc_dir,
+            step_idx,
+            sim_sec,
+            v_dt,
+            rim_width=rim_width,
+        )
+        lbc_paths.append(lp)
+        valid_times.append(v_dt.isoformat())
+        if step_idx > 0:
+            del st_step
+        gc.collect()
+
+    assert ic_state is not None and ic_surf is not None and init_dt is not None
+    lbc_meta: Dict[str, Any] = {
+        "source": "parent_wx1",
+        "parent_run_dir": str(Path(parent_run_dir)),
+        "parent_domain": str(parent_dom or "unknown"),
+        "start_lead_hours": float(lead0),
+        "valid_times_utc": valid_times,
+        "lbc_dir": str(eff_lbc_dir),
+        "lbc_files": [str(p) for p in lbc_paths],
+    }
+    return ic_state, ic_surf, init_dt, lbc_meta
+
+
+def run_nested_child_lam_pipeline(
+    parent_run_dir: Path | str,
+    *,
+    lam_domain: str = "lam_bnl_500m_fast",
+    lam_spec: Optional[DomainSpec] = None,
+    forecast_hours: float = 6.0,
+    start_lead_hours: float = 0.0,
+    nz: int = 65,
+    obs_dir: Optional[Path | str] = None,
+    outdir: Path | str = "data/forecasts",
+    runs_root: Optional[Path | str] = None,
+    run_dir: Optional[Path | str] = None,
+    run_tag: Optional[str] = None,
+    cycle_restart_hours: Sequence[float] = (6.0,),
+    ensemble_members: int = 0,
+    ensemble_lead_hours: Optional[float] = None,
+    ensemble_seed: Optional[int] = None,
+    ecmwf_schedule: bool = False,
+    enable_da: bool = False,
+    dt_s: Optional[float] = None,
+    physics_every: Optional[int] = None,
+    lbc_dir: Optional[Path | str] = None,
+    enable_ocean_si3: bool = False,
+    include_3d_diagnostics: bool = True,
+    ocean_nz: int = 16,
+    ocean_coupling_interval_s: float = 1800.0,
+    osisaf_wx1_path: Optional[Path | str] = None,
+    ocean_restart_in: Optional[Path | str] = None,
+    lam_static: Optional[Tuple[np.ndarray, Dict[str, np.ndarray]]] = None,
+    show_progress: bool = True,
+    log_steps: bool = True,
+    mem_profile_every: int = 0,
+    pbl_last: bool = False,
+    cy46_physics: bool = True,
+) -> Dict[str, Any]:
+    """Run a sub-km/LAM child forecast nested directly into a completed parent Tempest .wx1 run."""
+    t0_pipe = time.perf_counter()
+    lam_spec = lam_spec if lam_spec is not None else get_domain_spec(lam_domain, nz=nz)
+    dt_eff, phys_eff = resolve_lam_dt_physics(
+        lam_spec,
+        base_domain=lam_domain,
+        dt_s=dt_s,
+        physics_every=physics_every,
+    )
+    hs_lam, ss_lam = _resolve_static(lam_spec, lam_static)
+
+    with wx1.open_dataset(_discover_parent_forecast_wx1(parent_run_dir, start_lead_hours, forecast_hours)[0][0][1]) as ds0:
+        raw_t = ds0.attrs.get("valid_time_utc")
+        if raw_t:
+            init_hint = datetime.datetime.fromisoformat(str(raw_t).replace("Z", "+00:00")).astimezone(datetime.timezone.utc)
+        else:
+            sec = int(np.asarray(ds0["time"].values[0], dtype="datetime64[s]").astype(np.int64))
+            init_hint = datetime.datetime.fromtimestamp(sec, tz=datetime.timezone.utc)
+
+    if run_dir is not None:
+        layout = _ensure_run_layout_dirs(Path(run_dir))
+    elif runs_root is not None:
+        layout = create_run_layout(runs_root, init_hint, run_tag=run_tag)
+    else:
+        layout = create_run_layout(Path(outdir), init_hint, run_tag=run_tag)
+
+    out_root = layout["run_dir"]
+    eff_lbc_dir = Path(lbc_dir) if lbc_dir is not None else (out_root / f"lbc_{lam_spec.name}")
+    st_lam, sf_lam, init_dt, lbc_meta = prepare_parent_wx1_ic_and_lbc(
+        parent_run_dir,
+        lam_spec,
+        hs_lam,
+        ss_lam,
+        eff_lbc_dir,
+        forecast_hours=forecast_hours,
+        start_lead_hours=start_lead_hours,
+    )
+    logger.info(
+        "=== Tempest-NWP v2 Pipeline [Parent-WX1 Nested LAM: %s <- %s] | init=%s | nz=%d | hours=%.2fh | dt=%.2fs | phys_every=%d ===",
+        lam_spec.name,
+        lbc_meta["parent_domain"],
+        init_dt.isoformat(),
+        int(lam_spec.nz),
+        float(forecast_hours),
+        dt_eff,
+        phys_eff,
+    )
+    return _execute_standalone_lam_run(
+        lam_spec,
+        hs_lam,
+        ss_lam,
+        st_lam,
+        sf_lam,
+        init_dt,
+        layout,
+        eff_lbc_dir,
+        lbc_meta,
+        mode="lam_nested",
+        ic_source="parent_wx1",
+        t0_pipe=t0_pipe,
+        forecast_hours=forecast_hours,
+        dt_eff=dt_eff,
+        phys_eff=phys_eff,
+        obs_dir=obs_dir,
+        cycle_restart_hours=cycle_restart_hours,
+        ensemble_members=ensemble_members,
+        ensemble_lead_hours=ensemble_lead_hours,
+        ensemble_seed=ensemble_seed,
+        ecmwf_schedule=ecmwf_schedule,
+        enable_da=enable_da,
+        enable_ocean_si3=enable_ocean_si3,
+        include_3d_diagnostics=include_3d_diagnostics,
+        ocean_nz=ocean_nz,
+        ocean_coupling_interval_s=ocean_coupling_interval_s,
+        osisaf_wx1_path=osisaf_wx1_path,
+        ocean_restart_in=ocean_restart_in,
+        show_progress=show_progress,
+        log_steps=log_steps,
+        mem_profile_every=mem_profile_every,
+        pbl_last=pbl_last,
+        cy46_physics=cy46_physics,
+        extra_manifest={"parent_run_dir": str(Path(parent_run_dir)), "start_lead_hours": float(start_lead_hours)},
     )

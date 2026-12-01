@@ -369,3 +369,143 @@ def test_knmi_verify_offshore_platform_height_diag(tmp_path: Path) -> None:
     assert p_row["platform_z_wind_m"] == 74.0 and p_row["platform_z_temp_m"] == 35.0
     assert np.isfinite(p_row["mod_ws_plat10_ms"])
     assert "mod_t_plat_c" not in by_id["06260"]
+
+
+def test_subkm_lam_presets_tiling_and_relocation() -> None:
+    """Verify 500m, 100m, and 50m Benelux/W-DE/N-FR/NorthSea presets, VRAM tiling <=4.45 GiB, and relocation safety."""
+    from tempest_v2.cuda_bridge import plan_horizontal_tiling
+    from tempest_v2.projection import resolve_lam_dt_physics
+
+    expected = [
+        ("lam_bnl_ns_de_fr_500m", 1080, 1080, 500.0, 2.0, 10, (2, 2)),
+        ("lam_bnl_500m_fast", 512, 512, 500.0, 2.0, 10, (1, 1)),
+        ("lam_bnl_100m", 512, 512, 100.0, 0.5, 10, (1, 1)),
+        ("lam_bnl_50m", 512, 512, 50.0, 0.25, 10, (1, 1)),
+    ]
+    max_budget = int(4.45 * (1024**3))
+    for name, ny, nx, dx, dt_exp, ph_exp, tiles_exp in expected:
+        sp = get_domain_spec(name, nz=65)
+        assert (sp.ny, sp.nx, sp.dx_m, sp.dy_m) == (ny, nx, dx, dx)
+        dt_got, ph_got = resolve_lam_dt_physics(sp)
+        assert (dt_got, ph_got) == (dt_exp, ph_exp)
+        ty, tx, tile_b = plan_horizontal_tiling(sp.nz, sp.ny, sp.nx, moist=True, has_lbc=True, has_physics=True)
+        assert (ty, tx) == tiles_exp
+        assert tile_b <= max_budget
+
+    # Check aliases and relocated coordinate tags preserve small CFL dt
+    assert get_domain_spec("lam_500m", nz=65).name == "lam_bnl_ns_de_fr_500m"
+    assert get_domain_spec("lam_100m", nz=65).name == "lam_bnl_100m"
+    assert get_domain_spec("lam_50m", nz=65).name == "lam_bnl_50m"
+
+    sp_rel = get_domain_spec("lam_bnl_100m", nz=65, center_lat_deg=51.22, center_lon_deg=4.40)
+    assert sp_rel.name == "lam_bnl_100m_51p22N_4p40E"
+    assert abs(float(sp_rel.lat2d[sp_rel.ny // 2, sp_rel.nx // 2]) - 51.22) < 0.01
+    assert abs(float(sp_rel.lon2d[sp_rel.ny // 2, sp_rel.nx // 2]) - 4.40) < 0.01
+    assert resolve_lam_dt_physics(sp_rel) == (0.5, 10)
+
+
+def test_nested_parent_wx1_bbox_guard_and_gpu_smoke(tmp_path: Path) -> None:
+    """Verify parent-WX1 -> child nesting enforces bbox containment and runs a 16x16 GPU nested forecast cleanly."""
+    _require_cuda()
+    import json
+    from tempest_v2.ic_builder import _empty_surface_state_for_spec
+    from tempest_v2.projection import LCCProjection, _make_lcc_domain
+    from tempest_v2.runner import (
+        prepare_parent_wx1_ic_and_lbc,
+        run_nested_child_lam_pipeline,
+        write_forecast_wx1,
+    )
+
+    vgrid = VerticalGrid(nz=16, z_top_m=18_000.0, stretch_power=1.4)
+    proj = LCCProjection(lat1_deg=50.0, lat2_deg=54.0, lat0_deg=52.0, lon0_deg=5.0)
+    parent_spec = _make_lcc_domain(
+        "mini_parent_2p5km",
+        ny=16,
+        nx=16,
+        dx_m=2500.0,
+        projection=proj,
+        vertical=vgrid,
+        center_lat_deg=52.0,
+        center_lon_deg=5.0,
+    )
+    parent_hs = np.zeros((16, 16), dtype=np.float64)
+    st_p = {
+        "u": np.full((16, 16, 17), 8.0, dtype=np.float32),
+        "v": np.full((16, 17, 16), 2.0, dtype=np.float32),
+        "w": np.zeros((17, 16, 16), dtype=np.float32),
+        "theta_p": np.zeros((16, 16, 16), dtype=np.float32),
+        "pi_p": np.zeros((16, 16, 16), dtype=np.float32),
+        "qv": np.full((16, 16, 16), 0.006, dtype=np.float32),
+        "qc": np.zeros((16, 16, 16), dtype=np.float32),
+        "qr": np.zeros((16, 16, 16), dtype=np.float32),
+        "qi": np.zeros((16, 16, 16), dtype=np.float32),
+        "qs": np.zeros((16, 16, 16), dtype=np.float32),
+        "qg": np.zeros((16, 16, 16), dtype=np.float32),
+    }
+    sf_p = _empty_surface_state_for_spec(parent_spec)
+    sf_p["t2m"].fill(286.0)
+    sf_p["t_skin"].fill(286.0)
+    sf_p["soil_t"].fill(286.0)
+    sf_p["u10m"].fill(5.0)
+    sf_p["v10m"].fill(1.0)
+
+    parent_dir = tmp_path / "parent_run"
+    d3_dir = parent_dir / "d3"
+    t0 = datetime.datetime(2024, 6, 1, 0, 0, tzinfo=datetime.timezone.utc)
+    p0 = write_forecast_wx1(d3_dir / "forecast_mini_parent_T+000h.wx1", t0, 0.0, parent_spec, parent_hs, st_p, sf_p)
+    t1 = t0 + datetime.timedelta(hours=1)
+    p1 = write_forecast_wx1(d3_dir / "forecast_mini_parent_T+001h.wx1", t1, 1.0, parent_spec, parent_hs, st_p, sf_p)
+    (parent_dir / "manifest.json").write_text(
+        json.dumps({"domain": parent_spec.name, "lam": {"output_paths": [str(p0), str(p1)]}}),
+        encoding="utf-8",
+    )
+
+    slv_tmp = NonHydrostaticGPUSolver(
+        vgrid, dx_m=500.0, dy_m=500.0, hs_m=np.zeros((16, 16)), bc_x=1, bc_y=1, has_moist=True, has_physics=True
+    )
+    try:
+        child_static = slv_tmp.default_surface_static(lat_deg=52.0, lon_deg=5.0, lsm=1.0)
+    finally:
+        slv_tmp.close()
+
+    # 1. Out-of-bounds child raises clear ValueError
+    oob_child = _make_lcc_domain(
+        "mini_oob_5km", ny=16, nx=16, dx_m=5000.0, projection=proj, vertical=vgrid, center_lat_deg=52.0, center_lon_deg=5.0
+    )
+    with pytest.raises(ValueError, match="outside parent bbox"):
+        prepare_parent_wx1_ic_and_lbc(
+            parent_dir,
+            oob_child,
+            np.zeros((16, 16), dtype=np.float64),
+            child_static,
+            tmp_path / "lbc_oob",
+            forecast_hours=1.0,
+        )
+
+    # 2. Contained 500m child runs GPU forecast nested directly from parent WX-1 files
+    child_spec = _make_lcc_domain(
+        "mini_child_500m", ny=16, nx=16, dx_m=500.0, projection=proj, vertical=vgrid, center_lat_deg=52.0, center_lon_deg=5.0
+    )
+    child_run_dir = tmp_path / "child_500m_run"
+    summary = run_nested_child_lam_pipeline(
+        parent_dir,
+        lam_spec=child_spec,
+        forecast_hours=0.1,
+        nz=16,
+        dt_s=2.0,
+        physics_every=5,
+        run_dir=child_run_dir,
+        lam_static=(np.zeros((16, 16), dtype=np.float64), child_static),
+        enable_ocean_si3=False,
+        show_progress=False,
+        log_steps=False,
+        cy46_physics=True,
+        pbl_last=True,
+    )
+    mf = json.loads(Path(summary["manifest_path"]).read_text(encoding="utf-8"))
+    assert mf["mode"] == "lam_nested" and mf["ic_source"] == "parent_wx1"
+    outs = summary["lam"]["output_paths"]
+    assert len(outs) >= 1 and Path(outs[0]).is_file()
+    with wx1.open_dataset(outs[0]) as ds_out:
+        t2m_vals = np.asarray(ds_out["t2m"].values, dtype=np.float64)
+        assert np.all(np.isfinite(t2m_vals)) and 270.0 < float(t2m_vals.mean()) < 305.0

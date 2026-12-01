@@ -248,9 +248,20 @@ def tiles_for_bbox(
     return [(lat, lon) for lat in range(la0, la1 + 1) for lon in range(lo0, lo1 + 1)]
 
 
-def bbox_from_domain(domain_name: str, pad_deg: float = 0.5) -> Tuple[float, float, float, float]:
+def bbox_from_domain(
+    domain_name: str,
+    pad_deg: float = 0.5,
+    *,
+    center_lat_deg: Optional[float] = None,
+    center_lon_deg: Optional[float] = None,
+) -> Tuple[float, float, float, float]:
     """Compute `(lat_min, lat_max, lon_min, lon_max)` in [-180, 180] covering `domain_name`."""
-    spec = get_domain_spec(domain_name, nz=65)
+    spec = get_domain_spec(
+        domain_name,
+        nz=65,
+        center_lat_deg=center_lat_deg,
+        center_lon_deg=center_lon_deg,
+    )
     lat = spec.lat2d
     lon = ((spec.lon2d + 180.0) % 360.0) - 180.0
     lat_min = max(-90.0, float(lat.min()) - float(pad_deg))
@@ -1078,6 +1089,18 @@ def main(argv: Optional[List[str]] = None) -> None:
         help="Target Tempest domain for bbox slicing and --prepare-wx1 (default: lam_bnl_ns_de_2p5km)",
     )
     parser.add_argument(
+        "--center-lat",
+        type=float,
+        default=None,
+        help="Optional custom center latitude [deg N] for relocated sub-km LAM domains",
+    )
+    parser.add_argument(
+        "--center-lon",
+        type=float,
+        default=None,
+        help="Optional custom center longitude [deg E] for relocated sub-km LAM domains",
+    )
+    parser.add_argument(
         "--bbox",
         type=str,
         default=None,
@@ -1116,7 +1139,11 @@ def main(argv: Optional[List[str]] = None) -> None:
     fab_root = Path(args.fabdem_dir or (static_root / "fabdem_v12"))
     ahn_root = Path(args.ahn_dir or (static_root / "pdok_ahn"))
 
-    bbox = parse_bbox_arg(args.bbox) if args.bbox else bbox_from_domain(args.domain)
+    bbox = (
+        parse_bbox_arg(args.bbox)
+        if args.bbox
+        else bbox_from_domain(args.domain, center_lat_deg=args.center_lat, center_lon_deg=args.center_lon)
+    )
     print(f"Target domain={args.domain} | bbox=(lat {bbox[0]:.2f}..{bbox[1]:.2f}, lon {bbox[2]:.2f}..{bbox[3]:.2f})")
 
     if want_dem:
@@ -1198,7 +1225,11 @@ def main(argv: Optional[List[str]] = None) -> None:
         os.environ["TEMPEST_SOILGRIDS_DIR"] = str(sg_root)
         from tempest_v2.ic_builder import build_domain_static_fields
 
-        spec = get_domain_spec(args.domain)
+        spec = get_domain_spec(
+            args.domain,
+            center_lat_deg=args.center_lat,
+            center_lon_deg=args.center_lon,
+        )
         hs_m, surf = build_domain_static_fields(
             spec,
             dem_root=dem_root,

@@ -285,6 +285,10 @@ D1_DOMAIN_DEFAULT_DT_S: Dict[str, float] = {
 
 LAM_DOMAIN_DEFAULT_DT_S: Dict[str, float] = {
     "lam_bnl_ns_de_2p5km": 12.0,
+    "lam_bnl_ns_de_fr_500m": 2.0,
+    "lam_bnl_500m_fast": 2.0,
+    "lam_bnl_100m": 0.5,
+    "lam_bnl_50m": 0.25,
     "lam_eu_5km": 15.0,
     "d3_nl_2p5km": 12.0,
     "d3_benelux_de_2p5km": 12.0,
@@ -294,6 +298,10 @@ LAM_DOMAIN_DEFAULT_DT_S: Dict[str, float] = {
 
 LAM_DOMAIN_DEFAULT_PHYSICS_EVERY: Dict[str, int] = {
     "lam_bnl_ns_de_2p5km": 3,
+    "lam_bnl_ns_de_fr_500m": 10,
+    "lam_bnl_500m_fast": 10,
+    "lam_bnl_100m": 10,
+    "lam_bnl_50m": 10,
     "lam_eu_5km": 3,
     "d3_nl_2p5km": 3,
     "d3_benelux_de_2p5km": 3,
@@ -302,17 +310,153 @@ LAM_DOMAIN_DEFAULT_PHYSICS_EVERY: Dict[str, int] = {
 }
 
 
+def _format_center_tag(center_lat_deg: float, center_lon_deg: float) -> str:
+    lat_s = f"{abs(float(center_lat_deg)):.2f}".replace(".", "p") + ("N" if center_lat_deg >= 0.0 else "S")
+    lon_s = f"{abs(float(center_lon_deg)):.2f}".replace(".", "p") + ("E" if center_lon_deg >= 0.0 else "W")
+    return f"{lat_s}_{lon_s}"
+
+
+def _maybe_relocate_domain(
+    spec: DomainSpec,
+    center_lat_deg: Optional[float],
+    center_lon_deg: Optional[float],
+) -> DomainSpec:
+    if center_lat_deg is None and center_lon_deg is None:
+        return spec
+    if not spec.is_projected or spec.projection is None:
+        raise ValueError(
+            f"Custom center_lat_deg/center_lon_deg only supported for projected LAM domains, got '{spec.name}'"
+        )
+    def_lat = float(spec.lat2d[spec.ny // 2, spec.nx // 2])
+    def_lon = float(spec.lon2d[spec.ny // 2, spec.nx // 2])
+    clat = float(def_lat if center_lat_deg is None else center_lat_deg)
+    clon = float(def_lon if center_lon_deg is None else center_lon_deg)
+    tag = _format_center_tag(clat, clon)
+    proj = LCCProjection(
+        lat1_deg=max(-85.0, clat - 2.5),
+        lat2_deg=min(85.0, clat + 2.5),
+        lat0_deg=clat,
+        lon0_deg=clon,
+    )
+    return _make_lcc_domain(
+        f"{spec.name}_{tag}",
+        ny=spec.ny,
+        nx=spec.nx,
+        dx_m=spec.dx_m,
+        projection=proj,
+        vertical=spec.vertical,
+        center_lat_deg=clat,
+        center_lon_deg=clon,
+    )
+
+
+def resolve_lam_dt_physics(
+    spec: DomainSpec,
+    *,
+    base_domain: Optional[str] = None,
+    dt_s: Optional[float] = None,
+    physics_every: Optional[int] = None,
+) -> Tuple[float, int]:
+    """Resolve safe dynamics step [s] and physics cadence for a base or relocated LAM DomainSpec."""
+    candidates = [spec.name]
+    if base_domain:
+        candidates.append(base_domain)
+    parts = spec.name.rsplit("_", 2)
+    if len(parts) == 3 and parts[1][-1:] in ("N", "S") and parts[2][-1:] in ("E", "W"):
+        candidates.append(parts[0])
+    dt_def: Optional[float] = None
+    phys_def: Optional[int] = None
+    for c in candidates:
+        if dt_def is None and c in LAM_DOMAIN_DEFAULT_DT_S:
+            dt_def = float(LAM_DOMAIN_DEFAULT_DT_S[c])
+        if phys_def is None and c in LAM_DOMAIN_DEFAULT_PHYSICS_EVERY:
+            phys_def = int(LAM_DOMAIN_DEFAULT_PHYSICS_EVERY[c])
+    dx = float(spec.dx_m)
+    if dt_def is None:
+        dt_def = 0.25 if dx <= 75.0 else (0.5 if dx <= 200.0 else (2.0 if dx <= 750.0 else (6.0 if dx <= 2000.0 else 12.0)))
+    if phys_def is None:
+        phys_def = 10 if dx <= 750.0 else (5 if dx <= 2000.0 else 3)
+    return (
+        float(dt_s) if dt_s is not None else dt_def,
+        int(physics_every) if physics_every is not None else phys_def,
+    )
+
+
 def get_domain_spec(
     name: str,
     nz: int = 137,
     z_top_m: Optional[float] = None,
     stretch_power: float = 1.5,
+    center_lat_deg: Optional[float] = None,
+    center_lon_deg: Optional[float] = None,
 ) -> DomainSpec:
-    """Return canonical DomainSpec for D1 Global, D2 Europe LCC (7.5 km), D3 LCC (2.5/1.5 km), or standalone LAMs."""
+    """Return canonical DomainSpec for D1 Global, D2 Europe LCC (7.5 km), D3 LCC (2.5/1.5 km), or sub-km LAMs."""
+    spec = _get_domain_spec_preset(name, nz=nz, z_top_m=z_top_m, stretch_power=stretch_power)
+    return _maybe_relocate_domain(spec, center_lat_deg, center_lon_deg)
+
+
+def _get_domain_spec_preset(
+    name: str,
+    nz: int = 137,
+    z_top_m: Optional[float] = None,
+    stretch_power: float = 1.5,
+) -> DomainSpec:
     key = name.strip().lower().replace("-", "_")
     if z_top_m is None:
         z_top_m = 31_000.0 if nz >= 90 else 22_000.0
     vgrid = VerticalGrid(nz=nz, z_top_m=z_top_m, stretch_power=stretch_power)
+
+    if key in ("lam_bnl_ns_de_fr_500m", "lam_500m", "bnl_500m", "d4_500m"):
+        proj = LCCProjection(lat1_deg=50.0, lat2_deg=55.5, lat0_deg=52.1, lon0_deg=5.15)
+        return _make_lcc_domain(
+            "lam_bnl_ns_de_fr_500m",
+            ny=1080,
+            nx=1080,
+            dx_m=500.0,
+            projection=proj,
+            vertical=vgrid,
+            center_lat_deg=52.10,
+            center_lon_deg=5.15,
+        )
+
+    if key in ("lam_bnl_500m_fast", "lam_500m_fast", "nl_500m"):
+        proj = LCCProjection(lat1_deg=50.0, lat2_deg=55.5, lat0_deg=52.1, lon0_deg=5.15)
+        return _make_lcc_domain(
+            "lam_bnl_500m_fast",
+            ny=512,
+            nx=512,
+            dx_m=500.0,
+            projection=proj,
+            vertical=vgrid,
+            center_lat_deg=52.10,
+            center_lon_deg=5.15,
+        )
+
+    if key in ("lam_bnl_100m", "lam_100m", "bnl_100m", "d5_100m"):
+        proj = LCCProjection(lat1_deg=50.0, lat2_deg=55.5, lat0_deg=51.97, lon0_deg=4.93)
+        return _make_lcc_domain(
+            "lam_bnl_100m",
+            ny=512,
+            nx=512,
+            dx_m=100.0,
+            projection=proj,
+            vertical=vgrid,
+            center_lat_deg=51.97,
+            center_lon_deg=4.93,
+        )
+
+    if key in ("lam_bnl_50m", "lam_50m", "bnl_50m", "d6_50m"):
+        proj = LCCProjection(lat1_deg=50.0, lat2_deg=55.5, lat0_deg=51.97, lon0_deg=4.93)
+        return _make_lcc_domain(
+            "lam_bnl_50m",
+            ny=512,
+            nx=512,
+            dx_m=50.0,
+            projection=proj,
+            vertical=vgrid,
+            center_lat_deg=51.97,
+            center_lon_deg=4.93,
+        )
 
     if key in ("lam_bnl_ns_de_2p5km", "lam_bnl", "lam_bnl_2p5km", "bnl_ns_de_2p5km", "d3_nw", "d3_nw_2p5km"):
         proj = LCCProjection(lat1_deg=50.0, lat2_deg=55.5, lat0_deg=52.8, lon0_deg=4.5)
