@@ -287,8 +287,13 @@ LAM_DOMAIN_DEFAULT_DT_S: Dict[str, float] = {
     "lam_bnl_ns_de_2p5km": 12.0,
     "lam_bnl_ns_de_fr_500m": 2.0,
     "lam_bnl_500m_fast": 2.0,
+    "lam_nl_500m": 2.0,
+    "lam_brabant_250m": 1.0,
+    "lam_brabant_200m": 0.8,
+    "lam_brabant_100m": 0.5,
     "lam_bnl_100m": 0.5,
     "lam_bnl_50m": 0.25,
+    "lam_brabant_biesbosch_50m": 0.25,
     "lam_eu_5km": 15.0,
     "d3_nl_2p5km": 12.0,
     "d3_benelux_de_2p5km": 12.0,
@@ -300,8 +305,13 @@ LAM_DOMAIN_DEFAULT_PHYSICS_EVERY: Dict[str, int] = {
     "lam_bnl_ns_de_2p5km": 3,
     "lam_bnl_ns_de_fr_500m": 10,
     "lam_bnl_500m_fast": 10,
+    "lam_nl_500m": 10,
+    "lam_brabant_250m": 10,
+    "lam_brabant_200m": 10,
+    "lam_brabant_100m": 10,
     "lam_bnl_100m": 10,
     "lam_bnl_50m": 10,
+    "lam_brabant_biesbosch_50m": 10,
     "lam_eu_5km": 3,
     "d3_nl_2p5km": 3,
     "d3_benelux_de_2p5km": 3,
@@ -457,6 +467,47 @@ def _get_domain_spec_preset(
             center_lat_deg=51.97,
             center_lon_deg=4.93,
         )
+
+    regional_subkm_presets = {
+        "lam_nl_500m": (
+            ("lam_nl_500m", "heel_nl_500m", "nl_only_500m"),
+            700, 620, 500.0, 52.15, 5.30, 50.0, 54.0,
+        ),
+        "lam_brabant_250m": (
+            ("lam_brabant_250m", "brabant_250m", "noord_brabant_250m"),
+            440, 680, 250.0, 51.55, 5.12, 50.0, 54.0,
+        ),
+        "lam_brabant_200m": (
+            ("lam_brabant_200m", "brabant_200m", "noord_brabant_200m"),
+            550, 850, 200.0, 51.55, 5.12, 50.0, 54.0,
+        ),
+        "lam_brabant_100m": (
+            ("lam_brabant_100m", "brabant_100m", "noord_brabant_100m"),
+            1100, 1700, 100.0, 51.55, 5.12, 50.0, 54.0,
+        ),
+        "lam_brabant_biesbosch_50m": (
+            (
+                "lam_brabant_biesbosch_50m",
+                "brabant_biesbosch_50m",
+                "biesbosch_50m",
+                "biesbosch_breda_tilburg_50m",
+            ),
+            1080, 1000, 50.0, 51.64, 4.93, 50.0, 54.0,
+        ),
+    }
+    for preset_name, (aliases, ny_p, nx_p, dx_p, clat, clon, lat1_p, lat2_p) in regional_subkm_presets.items():
+        if key in aliases:
+            proj = LCCProjection(lat1_deg=lat1_p, lat2_deg=lat2_p, lat0_deg=clat, lon0_deg=clon)
+            return _make_lcc_domain(
+                preset_name,
+                ny=ny_p,
+                nx=nx_p,
+                dx_m=dx_p,
+                projection=proj,
+                vertical=vgrid,
+                center_lat_deg=clat,
+                center_lon_deg=clon,
+            )
 
     if key in ("lam_bnl_ns_de_2p5km", "lam_bnl", "lam_bnl_2p5km", "bnl_ns_de_2p5km", "d3_nw", "d3_nw_2p5km"):
         proj = LCCProjection(lat1_deg=50.0, lat2_deg=55.5, lat0_deg=52.8, lon0_deg=4.5)

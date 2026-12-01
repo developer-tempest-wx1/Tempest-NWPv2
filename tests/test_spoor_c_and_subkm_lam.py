@@ -509,3 +509,93 @@ def test_nested_parent_wx1_bbox_guard_and_gpu_smoke(tmp_path: Path) -> None:
     with wx1.open_dataset(outs[0]) as ds_out:
         t2m_vals = np.asarray(ds_out["t2m"].values, dtype=np.float64)
         assert np.all(np.isfinite(t2m_vals)) and 270.0 < float(t2m_vals.mean()) < 305.0
+
+
+
+def test_brabant_and_biesbosch_50m_presets_and_edge_margins():
+    from tempest_v2.cuda_bridge import DEFAULT_MAX_VRAM_BYTES, plan_horizontal_tiling
+    from tempest_v2.projection import resolve_lam_dt_physics
+
+    expected = [
+        ("lam_nl_500m", ("heel_nl_500m", "nl_only_500m"), (700, 620), 500.0, 2.0, 10),
+        ("lam_brabant_250m", ("brabant_250m", "noord_brabant_250m"), (440, 680), 250.0, 1.0, 10),
+        ("lam_brabant_200m", ("brabant_200m", "noord_brabant_200m"), (550, 850), 200.0, 0.8, 10),
+        ("lam_brabant_100m", ("brabant_100m", "noord_brabant_100m"), (1100, 1700), 100.0, 0.5, 10),
+        (
+            "lam_brabant_biesbosch_50m",
+            ("brabant_biesbosch_50m", "biesbosch_50m", "biesbosch_breda_tilburg_50m"),
+            (1080, 1000),
+            50.0,
+            0.25,
+            10,
+        ),
+    ]
+
+    specs = {}
+    for canonical, aliases, (ny_exp, nx_exp), dx_exp, dt_exp, phys_exp in expected:
+        spec = get_domain_spec(canonical, nz=65)
+        specs[canonical] = spec
+        assert spec.name == canonical
+        assert (spec.ny, spec.nx, spec.nz) == (ny_exp, nx_exp, 65)
+        assert spec.dx_m == pytest.approx(dx_exp)
+
+        dt_resolved, phys_resolved = resolve_lam_dt_physics(spec)
+        assert dt_resolved == pytest.approx(dt_exp)
+        assert phys_resolved == phys_exp
+
+        nt_y, nt_x, est_bytes = plan_horizontal_tiling(
+            65, spec.ny, spec.nx, moist=True, has_lbc=True, has_physics=True
+        )
+        assert nt_y >= 1 and nt_x >= 1
+        assert est_bytes <= DEFAULT_MAX_VRAM_BYTES
+
+        for alias in aliases:
+            alias_spec = get_domain_spec(alias, nz=65)
+            assert alias_spec.name == canonical
+            assert (alias_spec.ny, alias_spec.nx) == (ny_exp, nx_exp)
+
+    # All regional sub-km presets must sit strictly inside d3_nl_2p5km;
+    # the 50 m Biesbosch-Tilburg-Breda domain must also sit inside lam_brabant_250m.
+    nl_parent = get_domain_spec("d3_nl_2p5km", nz=65)
+    for canonical, spec in specs.items():
+        px, py = nl_parent.projection.latlon_to_xy(nl_parent.lat2d, nl_parent.lon2d)
+        cx, cy = nl_parent.projection.latlon_to_xy(spec.lat2d, spec.lon2d)
+        assert float(cx.min()) > float(px.min()) + nl_parent.dx_m, canonical
+        assert float(cx.max()) < float(px.max()) - nl_parent.dx_m, canonical
+        assert float(cy.min()) > float(py.min()) + nl_parent.dx_m, canonical
+        assert float(cy.max()) < float(py.max()) - nl_parent.dx_m, canonical
+
+    brabant_250m = specs["lam_brabant_250m"]
+    biesbosch_50m = specs["lam_brabant_biesbosch_50m"]
+    bx_p, by_p = brabant_250m.projection.latlon_to_xy(brabant_250m.lat2d, brabant_250m.lon2d)
+    bx_c, by_c = brabant_250m.projection.latlon_to_xy(biesbosch_50m.lat2d, biesbosch_50m.lon2d)
+    assert float(bx_c.min()) > float(bx_p.min()) + 5000.0
+    assert float(bx_c.max()) < float(bx_p.max()) - 5000.0
+    assert float(by_c.min()) > float(by_p.min()) + 5000.0
+    assert float(by_c.max()) < float(by_p.max()) - 5000.0
+
+    # Every requested place in Biesbosch/Geertruidenberg/Made/Breda/Hulten/Tilburg/Goirle/Hilvarenbeek
+    # must lie at least 5.0 km inside the outer edge (LBC relaxation rim = 16 * 50 m = 0.80 km).
+    gx_m, gy_m = biesbosch_50m.projection.latlon_to_xy(biesbosch_50m.lat2d, biesbosch_50m.lon2d)
+    targets = {
+        "Biesbosch_NW_Dordtse": (51.830, 4.650),
+        "Biesbosch_NO_Werkendam": (51.810, 4.860),
+        "Geertruidenberg": (51.701, 4.860),
+        "Made": (51.679, 4.793),
+        "Breda_west_Prinsenbeek": (51.590, 4.700),
+        "Hulten_Gilze_Rijen": (51.566, 4.933),
+        "Tilburg_oost_Berkel_Enschot": (51.575, 5.150),
+        "Goirle_zuid": (51.500, 5.060),
+        "Hilvarenbeek_ZO_Esbeek": (51.445, 5.200),
+    }
+    lbc_rim_km = 16.0 * biesbosch_50m.dx_m / 1000.0
+    assert lbc_rim_km == pytest.approx(0.80)
+    for place, (lat_p, lon_p) in targets.items():
+        px_m, py_m = biesbosch_50m.projection.latlon_to_xy(np.array([lat_p]), np.array([lon_p]))
+        margin_km = min(
+            float(px_m[0]) - float(gx_m.min()),
+            float(gx_m.max()) - float(px_m[0]),
+            float(py_m[0]) - float(gy_m.min()),
+            float(gy_m.max()) - float(py_m[0]),
+        ) / 1000.0
+        assert margin_km >= 5.0, f"{place} edge margin {margin_km:.2f} km < 5.0 km"
