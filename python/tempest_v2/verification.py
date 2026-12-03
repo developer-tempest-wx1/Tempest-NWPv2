@@ -911,6 +911,131 @@ def apply_land_surface_oi_from_increments(
     return ana_surf
 
 
+def _apply_surface_cryosphere_and_lhn(
+    spec: DomainSpec,
+    state_3d: Dict[str, np.ndarray],
+    ana_state: Dict[str, np.ndarray],
+    surf_state: Dict[str, np.ndarray],
+    hs: np.ndarray,
+    lsm: np.ndarray,
+    *,
+    sst_updated: Optional[np.ndarray] = None,
+    iau_forcing: Optional[Dict[str, np.ndarray]] = None,
+    obs_dir: Optional[Path | str] = None,
+    radar_rain_rate_mm_h: Optional[np.ndarray] = None,
+    model_rain_rate_mm_h: Optional[np.ndarray] = None,
+    theta_sfc_ref: float = 288.15,
+    p_sfc_ref: float = 101_325.0,
+    n_ref_hz: float = 0.01,
+    iau_tau_sec: float = 900.0,
+) -> Dict[str, np.ndarray]:
+    """Shared deterministic surface OI, SST update, OSI-SAF cryosphere, and Radar LHN post-processing."""
+    z_0 = float(spec.vertical.zeta_s[0]) + float(spec.vertical.B_s[0]) * hs
+    ref0 = VerticalGrid.reference_state(
+        z_0[None, :, :], theta_sfc_k=theta_sfc_ref, p_sfc_pa=p_sfc_ref, brunt_vaisala_hz=n_ref_hz
+    )
+    th0_bg = ref0["theta_bar"][0] + np.asarray(state_3d["theta_p"][0], dtype=np.float64)
+    pi0_bg = np.maximum(1e-4, ref0["pi_bar"][0] + np.asarray(state_3d["pi_p"][0], dtype=np.float64))
+    th0_ana = ref0["theta_bar"][0] + np.asarray(ana_state["theta_p"][0], dtype=np.float64)
+    pi0_ana = np.maximum(1e-4, ref0["pi_bar"][0] + np.asarray(ana_state["pi_p"][0], dtype=np.float64))
+    t0_bg_2d = th0_bg * pi0_bg
+    t0_ana = th0_ana * pi0_ana
+    dt0 = (t0_ana - t0_bg_2d).astype(np.float64)
+    qv0_bg_2d = np.asarray(state_3d.get("qv", np.zeros_like(t0_bg_2d)), dtype=np.float64)
+    if qv0_bg_2d.ndim == 3:
+        qv0_bg_2d = qv0_bg_2d[0]
+    qv0_ana_2d = np.asarray(ana_state.get("qv", np.zeros_like(t0_bg_2d)), dtype=np.float64)
+    if qv0_ana_2d.ndim == 3:
+        qv0_ana_2d = qv0_ana_2d[0]
+    dqv0 = qv0_ana_2d - qv0_bg_2d
+    p0_bg_2d = P0_PA * np.power(np.maximum(1e-4, pi0_bg), 1.0 / KAPPA)
+    ana_surf = apply_land_surface_oi_from_increments(
+        surf_state, dt0, dqv0, t0_bg_2d, qv0_bg_2d, p0_bg_2d, lsm
+    )
+    if sst_updated is not None and "sst_bulk" in ana_surf:
+        ana_surf["sst_bulk"] = sst_updated.astype(np.float32)
+
+    # Apply OSI-SAF cryosphere sea-ice concentration / thickness on both projected (D2/D3) and global spherical (D1) grids
+    if obs_dir is not None:
+        osi = _read_obs_prefix(Path(obs_dir), "osi_saf_sea_ice")
+        if osi is not None and "ice_conc" in osi:
+            ic_vals = np.asarray(osi["ice_conc"], dtype=np.float64)
+            it_vals = np.asarray(
+                osi.get("ice_thick", np.clip(0.4 + 1.8 * (np.maximum(ic_vals, 0.0) ** 1.5), 0.1, 4.5)),
+                dtype=np.float64,
+            )
+            ic_lats = np.asarray(osi["lat"], dtype=np.float64)
+            ic_lons = np.asarray(osi["lon"], dtype=np.float64)
+            ice_mask = np.isfinite(ic_vals) & (ic_vals >= 0.15) & np.isfinite(ic_lats) & np.isfinite(ic_lons)
+            if np.any(ice_mask):
+                if spec.is_projected and spec.projection is not None:
+                    xm, ym = spec.projection.latlon_to_xy(ic_lats[ice_mask], ic_lons[ice_mask])
+                    ii = np.round((xm - float(spec.x_m[0])) / spec.dx_m).astype(np.int64)
+                    jj = np.round((ym - float(spec.y_m[0])) / spec.dy_m).astype(np.int64)
+                else:
+                    lon_m = ic_lons[ice_mask] % 360.0 if float(spec.x_m[-1]) > 180.0 else (((ic_lons[ice_mask] + 180.0) % 360.0) - 180.0)
+                    dx_deg = float(spec.x_m[1] - spec.x_m[0]) if len(spec.x_m) > 1 else 1.0
+                    dy_deg = float(spec.y_m[1] - spec.y_m[0]) if len(spec.y_m) > 1 else 1.0
+                    ii = np.round((lon_m - float(spec.x_m[0])) / dx_deg).astype(np.int64)
+                    jj = np.round((ic_lats[ice_mask] - float(spec.y_m[0])) / dy_deg).astype(np.int64)
+                valid_ij = (ii >= 0) & (ii < spec.nx) & (jj >= 0) & (jj < spec.ny)
+                ic_m = ic_vals[ice_mask][valid_ij]
+                it_m = it_vals[ice_mask][valid_ij]
+                for j_pt, i_pt, c_pt, h_pt in zip(jj[valid_ij], ii[valid_ij], ic_m, it_m):
+                    if float(lsm[j_pt, i_pt]) < 0.5:
+                        if "sst_bulk" in ana_surf:
+                            ana_surf["sst_bulk"][j_pt, i_pt] = np.float32(271.35)
+                        if "sea_ice_frac" in ana_surf:
+                            ana_surf["sea_ice_frac"][j_pt, i_pt] = np.float32(min(0.997, max(0.0, c_pt)))
+                        if "sea_ice_thick" in ana_surf:
+                            ana_surf["sea_ice_thick"][j_pt, i_pt] = np.float32(max(0.15, h_pt))
+                        if "sea_ice_tsfc" in ana_surf:
+                            ana_surf["sea_ice_tsfc"][j_pt, i_pt] = np.float32(min(float(ana_surf["sea_ice_tsfc"][j_pt, i_pt]), 271.15))
+                        if "sea_ice_albedo" in ana_surf:
+                            ana_surf["sea_ice_albedo"][j_pt, i_pt] = np.float32(0.72)
+
+    # Radar Latent Heat Nudging (LHN) via compute_lhn_tendencies
+    if radar_rain_rate_mm_h is None and obs_dir is not None:
+        for cand_d in _expand_obs_search_dirs(Path(obs_dir)):
+            rad_p = cand_d / "radar_obs.wx1"
+            if rad_p.is_file():
+                with wx1.open_dataset(rad_p) as rds:
+                    vname = "rain_rate_mm_h" if "rain_rate_mm_h" in rds else next(iter(rds.data_vars), None)
+                    if vname is not None:
+                        arr_r = np.asarray(rds[vname].values, dtype=np.float64)
+                        if arr_r.shape == (spec.ny, spec.nx):
+                            radar_rain_rate_mm_h = arr_r
+                            break
+
+    if radar_rain_rate_mm_h is not None:
+        _, z_s, _ = spec.vertical.heights_3d(hs)
+        mod_rr_mm_h = (
+            np.asarray(model_rain_rate_mm_h, dtype=np.float64)
+            if model_rain_rate_mm_h is not None
+            else np.zeros((spec.ny, spec.nx), dtype=np.float64)
+        )
+        ref_full = VerticalGrid.reference_state(
+            z_s, theta_sfc_k=theta_sfc_ref, p_sfc_pa=p_sfc_ref, brunt_vaisala_hz=n_ref_hz
+        )
+        dth_lhn, dqv_lhn = compute_lhn_tendencies(
+            np.asarray(radar_rain_rate_mm_h, dtype=np.float64) / 3600.0,
+            mod_rr_mm_h / 3600.0,
+            z_s,
+            hs,
+            ref_full["rho_bar"],
+            ana_state["theta_p"],
+            ref_full["pi_bar"],
+            ana_state["qv"],
+            qc=ana_state.get("qc"),
+            tau_lhn_sec=iau_tau_sec,
+        )
+        if iau_forcing is not None:
+            iau_forcing["theta_p"] = (iau_forcing["theta_p"] + dth_lhn).astype(np.float32)
+        ana_state["qv"] = np.clip(ana_state["qv"] + dqv_lhn * float(iau_tau_sec), 0.0, 0.045).astype(np.float32)
+
+    return ana_surf
+
+
 def run_domain_3dvar(
     spec: DomainSpec,
     state_3d: Dict[str, np.ndarray],
@@ -932,8 +1057,45 @@ def run_domain_3dvar(
     dtheta_dt_mp: Optional[np.ndarray] = None,
     compute_iau: bool = True,
     huber_varqc_delta: float = 3.0,
+    da_engine: str = "classical",
+    enable_ai_qc: bool = False,
+    ai_da_checkpoint: Optional[Path | str] = None,
+    ai_qc_checkpoint: Optional[Path | str] = None,
+    ai_da_device: str = "auto",
+    ai_da_blend: float = 1.0,
+    valid_time_utc: Optional[datetime.datetime] = None,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray], Optional[Dict[str, np.ndarray]], Var3DResult]:
-    """Run balanced 3D-Var / 4D-FGAT + Radar LHN + OSI-SAF cryosphere update and return analysis + IAU forcing."""
+    """Run balanced 3D-Var / 4D-FGAT (or opt-in AI 4D-Var + AI-QC) + Radar LHN + OSI-SAF update."""
+    if da_engine == "ai_4dvar":
+        from tempest_v2.da.ai_4dvar_driver import run_domain_ai_4dvar
+
+        return run_domain_ai_4dvar(
+            spec,
+            state_3d,
+            surf_state,
+            hs_m,
+            lsm,
+            obs_list,
+            theta_sfc_ref=theta_sfc_ref,
+            p_sfc_ref=p_sfc_ref,
+            n_ref_hz=n_ref_hz,
+            iau_tau_sec=iau_tau_sec,
+            trajectory=trajectory,
+            obs_dir=obs_dir,
+            radar_rain_rate_mm_h=radar_rain_rate_mm_h,
+            model_rain_rate_mm_h=model_rain_rate_mm_h,
+            compute_iau=compute_iau,
+            huber_varqc_delta=huber_varqc_delta,
+            enable_ai_qc=enable_ai_qc,
+            ai_da_checkpoint=ai_da_checkpoint,
+            ai_qc_checkpoint=ai_qc_checkpoint,
+            ai_da_device=ai_da_device,
+            ai_da_blend=ai_da_blend,
+            valid_time_utc=valid_time_utc,
+        )
+    if da_engine != "classical":
+        raise ValueError(f"Unsupported da_engine='{da_engine}'; expected 'classical' or 'ai_4dvar'.")
+
     t0_var = time.perf_counter()
     hs = np.asarray(hs_m, dtype=np.float64)
 
@@ -1035,8 +1197,34 @@ def run_domain_3dvar(
         c_hop = VarObservationOperator(
             c_spec, c_hs, c_bg, theta_sfc_ref=theta_sfc_ref, p_sfc_ref=p_sfc_ref, n_ref_hz=n_ref_hz
         )
+        eff_obs = obs_list
+        if enable_ai_qc and obs_list:
+            from tempest_v2.da.ai_4dvar_driver import resolve_ai_qc_checkpoint
+            from tempest_v2.da.ai_qc import apply_ai_qc_to_observations
+
+            qc_ckpt = resolve_ai_qc_checkpoint(spec, ai_qc_checkpoint, ai_da_checkpoint)
+            eff_obs, _, qc_st = apply_ai_qc_to_observations(
+                list(obs_list),
+                c_hop,
+                c_bg,
+                c_spec,
+                c_hs,
+                c_lsm.astype(np.float64),
+                valid_time_utc=valid_time_utc,
+                trajectory=c_traj,
+                qc_checkpoint_path=qc_ckpt,
+                device=ai_da_device,
+            )
+            logger.info(
+                "[%s][AI-QC] total=%d accepted=%d rejected_l13=%d rejected_ai=%d",
+                spec.name,
+                qc_st.get("total", 0),
+                qc_st.get("accepted", 0),
+                qc_st.get("rejected_layer13", 0),
+                qc_st.get("rejected_ai_net", 0),
+            )
         c_filter = RecursiveSpatialFilter(
-            c_spec.dx_m, c_spec.dy_m, dz_m=dz_avg, length_scale_h_m=length_scale_h_m, length_scale_v_m=2_000.0, num_passes=2
+            c_spec.dx_m, spec.dy_m, dz_m=dz_avg, length_scale_h_m=length_scale_h_m, length_scale_v_m=2_000.0, num_passes=2
         )
         c_bal = BalanceOperator(
             c_spec, c_hs, theta_sfc_ref=theta_sfc_ref, p_sfc_ref=p_sfc_ref, n_ref_hz=n_ref_hz
@@ -1057,10 +1245,10 @@ def run_domain_3dvar(
             c_spec.ny,
             c_spec.nx,
             stride,
-            len(obs_list),
+            len(eff_obs),
             c_traj is not None,
         )
-        c_res = solve_3dvar_pcg(c_bg, obs_list, c_hop, c_filter, cfg, balance_op=c_bal, land_mask=c_lsm, trajectory=c_traj)
+        c_res = solve_3dvar_pcg(c_bg, eff_obs, c_hop, c_filter, cfg, balance_op=c_bal, land_mask=c_lsm, trajectory=c_traj)
 
         # Memory-frugal separable 1D float32 prolongation one variable at a time (no simultaneous 5-var fine_inc/updated_c copies)
         fy = np.clip(np.arange(spec.ny, dtype=np.float32) / float(stride), 0.0, float(c_spec.ny - 1.00001))
@@ -1167,6 +1355,32 @@ def run_domain_3dvar(
         hop = VarObservationOperator(
             spec, hs, bg_centered, theta_sfc_ref=theta_sfc_ref, p_sfc_ref=p_sfc_ref, n_ref_hz=n_ref_hz
         )
+        eff_obs = obs_list
+        if enable_ai_qc and obs_list:
+            from tempest_v2.da.ai_4dvar_driver import resolve_ai_qc_checkpoint
+            from tempest_v2.da.ai_qc import apply_ai_qc_to_observations
+
+            qc_ckpt = resolve_ai_qc_checkpoint(spec, ai_qc_checkpoint, ai_da_checkpoint)
+            eff_obs, _, qc_st = apply_ai_qc_to_observations(
+                list(obs_list),
+                hop,
+                bg_centered,
+                spec,
+                hs,
+                np.asarray(lsm, dtype=np.float64),
+                valid_time_utc=valid_time_utc,
+                trajectory=eff_traj,
+                qc_checkpoint_path=qc_ckpt,
+                device=ai_da_device,
+            )
+            logger.info(
+                "[%s][AI-QC] total=%d accepted=%d rejected_l13=%d rejected_ai=%d",
+                spec.name,
+                qc_st.get("total", 0),
+                qc_st.get("accepted", 0),
+                qc_st.get("rejected_layer13", 0),
+                qc_st.get("rejected_ai_net", 0),
+            )
         spatial_filter = RecursiveSpatialFilter(
             spec.dx_m, spec.dy_m, dz_m=dz_avg, length_scale_h_m=length_scale_h_m, length_scale_v_m=2_000.0, num_passes=2
         )
@@ -1185,12 +1399,12 @@ def run_domain_3dvar(
             spec.nz,
             spec.ny,
             spec.nx,
-            len(obs_list),
+            len(eff_obs),
             eff_traj is not None,
         )
         res = solve_3dvar_pcg(
             bg_centered,
-            obs_list,
+            eff_obs,
             hop,
             spatial_filter,
             cfg,
@@ -1236,103 +1450,23 @@ def run_domain_3dvar(
         else:
             iau_forcing = None
 
-    # Adjust 2m temperature/moisture, skin temperature, soil_t/soil_m (Mahfouf 1991 / Cy50r1 OI), and SST
-    th0_ana = ref0["theta_bar"][0] + np.asarray(ana_state["theta_p"][0], dtype=np.float64)
-    pi0_ana = np.maximum(1e-4, ref0["pi_bar"][0] + np.asarray(ana_state["pi_p"][0], dtype=np.float64))
-    t0_bg_2d = th0 * pi0
-    t0_ana = th0_ana * pi0_ana
-    dt0 = (t0_ana - t0_bg_2d).astype(np.float64)
-    qv0_bg_2d = np.asarray(state_3d.get("qv", np.zeros_like(t0_bg_2d)), dtype=np.float64)
-    if qv0_bg_2d.ndim == 3:
-        qv0_bg_2d = qv0_bg_2d[0]
-    qv0_ana_2d = np.asarray(ana_state.get("qv", np.zeros_like(t0_bg_2d)), dtype=np.float64)
-    if qv0_ana_2d.ndim == 3:
-        qv0_ana_2d = qv0_ana_2d[0]
-    dqv0 = qv0_ana_2d - qv0_bg_2d
-    p0_bg_2d = P0_PA * np.power(np.maximum(1e-4, pi0), 1.0 / KAPPA)
-    ana_surf = apply_land_surface_oi_from_increments(
-        surf_state, dt0, dqv0, t0_bg_2d, qv0_bg_2d, p0_bg_2d, lsm
+    ana_surf = _apply_surface_cryosphere_and_lhn(
+        spec,
+        state_3d,
+        ana_state,
+        surf_state,
+        hs,
+        np.asarray(lsm, dtype=np.float64),
+        sst_updated=sst_updated,
+        iau_forcing=iau_forcing,
+        obs_dir=obs_dir,
+        radar_rain_rate_mm_h=radar_rain_rate_mm_h,
+        model_rain_rate_mm_h=model_rain_rate_mm_h,
+        theta_sfc_ref=theta_sfc_ref,
+        p_sfc_ref=p_sfc_ref,
+        n_ref_hz=n_ref_hz,
+        iau_tau_sec=iau_tau_sec,
     )
-    if sst_updated is not None and "sst_bulk" in ana_surf:
-        ana_surf["sst_bulk"] = sst_updated.astype(np.float32)
-
-    # Apply OSI-SAF cryosphere sea-ice concentration / thickness on both projected (D2/D3) and global spherical (D1) grids
-    if obs_dir is not None:
-        osi = _read_obs_prefix(Path(obs_dir), "osi_saf_sea_ice")
-        if osi is not None and "ice_conc" in osi:
-            ic_vals = np.asarray(osi["ice_conc"], dtype=np.float64)
-            it_vals = np.asarray(
-                osi.get("ice_thick", np.clip(0.4 + 1.8 * (np.maximum(ic_vals, 0.0) ** 1.5), 0.1, 4.5)),
-                dtype=np.float64,
-            )
-            ic_lats = np.asarray(osi["lat"], dtype=np.float64)
-            ic_lons = np.asarray(osi["lon"], dtype=np.float64)
-            ice_mask = np.isfinite(ic_vals) & (ic_vals >= 0.15) & np.isfinite(ic_lats) & np.isfinite(ic_lons)
-            if np.any(ice_mask):
-                if spec.is_projected and spec.projection is not None:
-                    xm, ym = spec.projection.latlon_to_xy(ic_lats[ice_mask], ic_lons[ice_mask])
-                    ii = np.round((xm - float(spec.x_m[0])) / spec.dx_m).astype(np.int64)
-                    jj = np.round((ym - float(spec.y_m[0])) / spec.dy_m).astype(np.int64)
-                else:
-                    lon_m = ic_lons[ice_mask] % 360.0 if float(spec.x_m[-1]) > 180.0 else (((ic_lons[ice_mask] + 180.0) % 360.0) - 180.0)
-                    dx_deg = float(spec.x_m[1] - spec.x_m[0]) if len(spec.x_m) > 1 else 1.0
-                    dy_deg = float(spec.y_m[1] - spec.y_m[0]) if len(spec.y_m) > 1 else 1.0
-                    ii = np.round((lon_m - float(spec.x_m[0])) / dx_deg).astype(np.int64)
-                    jj = np.round((ic_lats[ice_mask] - float(spec.y_m[0])) / dy_deg).astype(np.int64)
-                valid_ij = (ii >= 0) & (ii < spec.nx) & (jj >= 0) & (jj < spec.ny)
-                ic_m = ic_vals[ice_mask][valid_ij]
-                it_m = it_vals[ice_mask][valid_ij]
-                for j_pt, i_pt, c_pt, h_pt in zip(jj[valid_ij], ii[valid_ij], ic_m, it_m):
-                    if float(lsm[j_pt, i_pt]) < 0.5:
-                        if "sst_bulk" in ana_surf:
-                            ana_surf["sst_bulk"][j_pt, i_pt] = np.float32(271.35)
-                        if "sea_ice_frac" in ana_surf:
-                            ana_surf["sea_ice_frac"][j_pt, i_pt] = np.float32(min(0.997, max(0.0, c_pt)))
-                        if "sea_ice_thick" in ana_surf:
-                            ana_surf["sea_ice_thick"][j_pt, i_pt] = np.float32(max(0.15, h_pt))
-                        if "sea_ice_tsfc" in ana_surf:
-                            ana_surf["sea_ice_tsfc"][j_pt, i_pt] = np.float32(min(float(ana_surf["sea_ice_tsfc"][j_pt, i_pt]), 271.15))
-                        if "sea_ice_albedo" in ana_surf:
-                            ana_surf["sea_ice_albedo"][j_pt, i_pt] = np.float32(0.72)
-
-    # Radar Latent Heat Nudging (LHN) via compute_lhn_tendencies
-    if radar_rain_rate_mm_h is None and obs_dir is not None:
-        for cand_d in _expand_obs_search_dirs(Path(obs_dir)):
-            rad_p = cand_d / "radar_obs.wx1"
-            if rad_p.is_file():
-                with wx1.open_dataset(rad_p) as rds:
-                    vname = "rain_rate_mm_h" if "rain_rate_mm_h" in rds else next(iter(rds.data_vars), None)
-                    if vname is not None:
-                        arr_r = np.asarray(rds[vname].values, dtype=np.float64)
-                        if arr_r.shape == (spec.ny, spec.nx):
-                            radar_rain_rate_mm_h = arr_r
-                            break
-
-    if radar_rain_rate_mm_h is not None:
-        _, z_s, _ = spec.vertical.heights_3d(hs)
-        mod_rr_mm_h = (
-            np.asarray(model_rain_rate_mm_h, dtype=np.float64)
-            if model_rain_rate_mm_h is not None
-            else np.zeros((spec.ny, spec.nx), dtype=np.float64)
-        )
-        ref_full = VerticalGrid.reference_state(
-            z_s, theta_sfc_k=theta_sfc_ref, p_sfc_pa=p_sfc_ref, brunt_vaisala_hz=n_ref_hz
-        )
-        dth_lhn, dqv_lhn = compute_lhn_tendencies(
-            np.asarray(radar_rain_rate_mm_h, dtype=np.float64) / 3600.0,
-            mod_rr_mm_h / 3600.0,
-            z_s,
-            hs,
-            ref_full["rho_bar"],
-            ana_state["theta_p"],
-            ref_full["pi_bar"],
-            ana_state["qv"],
-            qc=ana_state.get("qc"),
-            tau_lhn_sec=iau_tau_sec,
-        )
-        if iau_forcing is not None:
-            iau_forcing["theta_p"] = (iau_forcing["theta_p"] + dth_lhn).astype(np.float32)
-        ana_state["qv"] = np.clip(ana_state["qv"] + dqv_lhn * float(iau_tau_sec), 0.0, 0.045).astype(np.float32)
 
     logger.info(
         "[%s] 3D-Var/4D-FGAT done in %.2fs | J0=%.2f -> Jf=%.2f | iters=%d | converged=%s | iau=%s",

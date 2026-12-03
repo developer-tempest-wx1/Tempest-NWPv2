@@ -573,6 +573,8 @@ def run_domain_forecast(
     mem_profile_every: int = 0,
     pbl_last: bool = False,
     cy46_physics: bool = False,
+    da_engine: str = "classical",
+    enable_ai_qc: bool = False,
 ) -> Dict[str, Any]:
     """Integrate one nest on GPU with optional NEMO+SI3 coupling, Davies LBCs, IAU, WX-1 outputs & restart."""
     init_dt = (
@@ -613,6 +615,8 @@ def run_domain_forecast(
         "cy46_physics": "true" if bool(cy46_physics) else "false",
         "pbl_last": "true" if bool(pbl_last) else "false",
         "enable_ocean_si3": "true" if bool(enable_ocean_si3) else "false",
+        "da_engine": str(da_engine),
+        "enable_ai_qc": "true" if bool(enable_ai_qc) else "false",
         "lbc_rim_width": str(int(eff_lbc_rim)),
         "lbc_tau_max_s": f"{float(eff_lbc_tau):.5f}",
     }
@@ -1140,6 +1144,13 @@ def _run_d3_da(
     init_dt: datetime.datetime,
     obs_dir: Optional[Path | str],
     enable_da: bool,
+    *,
+    da_engine: str = "classical",
+    enable_ai_qc: bool = False,
+    ai_da_checkpoint: Optional[Path | str] = None,
+    ai_qc_checkpoint: Optional[Path | str] = None,
+    ai_da_device: str = "auto",
+    ai_da_blend: float = 1.0,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray], Optional[Dict[str, np.ndarray]], Dict[str, Any]]:
     da_metrics: Dict[str, Any] = {}
     iau_d3 = None
@@ -1157,8 +1168,24 @@ def _run_d3_da(
             da_metrics["verify_bg"] = verify_against_stations(d3_spec, st_bg, sf_d3, hs_d3, stn_rows)
             use_iau = not (d3_spec.is_spherical and d3_spec.nz * d3_spec.ny * d3_spec.nx >= 50_000_000)
             ana_st, sf_d3, iau_d3, var_res = run_domain_3dvar(
-                d3_spec, st_bg, sf_d3, hs_d3, ss_d3["lsm"], obs_list, obs_dir=obs_dir, compute_iau=use_iau
+                d3_spec,
+                st_bg,
+                sf_d3,
+                hs_d3,
+                ss_d3["lsm"],
+                obs_list,
+                obs_dir=obs_dir,
+                compute_iau=use_iau,
+                da_engine=da_engine,
+                enable_ai_qc=enable_ai_qc,
+                ai_da_checkpoint=ai_da_checkpoint,
+                ai_qc_checkpoint=ai_qc_checkpoint,
+                ai_da_device=ai_da_device,
+                ai_da_blend=ai_da_blend,
+                valid_time_utc=init_dt,
             )
+            da_metrics["da_engine"] = str(da_engine)
+            da_metrics["enable_ai_qc"] = bool(enable_ai_qc)
             da_metrics["var3d"] = {
                 "j0": var_res.initial_cost_j0,
                 "jf": var_res.final_cost_j,
@@ -1316,6 +1343,12 @@ def run_two_nest_pipeline(
     mem_profile_every: int = 0,
     pbl_last: bool = False,
     cy46_physics: bool = False,
+    da_engine: str = "classical",
+    enable_ai_qc: bool = False,
+    ai_da_checkpoint: Optional[Path | str] = None,
+    ai_qc_checkpoint: Optional[Path | str] = None,
+    ai_da_device: str = "auto",
+    ai_da_blend: float = 1.0,
 ) -> Dict[str, Any]:
     """Run operational D2 (7.5 km Europe) -> WX-1 LBC -> D3 (2.5 km Benelux+DE default) pipeline."""
     t0_pipe = time.perf_counter()
@@ -1379,7 +1412,20 @@ def run_two_nest_pipeline(
     ens_dom_key = ensemble_domain.strip().lower()
 
     st_d2, sf_d2, iau_d2, da_d2 = _run_d3_da(
-        d2_spec, st_d2, sf_d2, hs_d2, ss_d2, init_dt, obs_dir, enable_da
+        d2_spec,
+        st_d2,
+        sf_d2,
+        hs_d2,
+        ss_d2,
+        init_dt,
+        obs_dir,
+        enable_da,
+        da_engine=da_engine,
+        enable_ai_qc=enable_ai_qc,
+        ai_da_checkpoint=ai_da_checkpoint,
+        ai_qc_checkpoint=ai_qc_checkpoint,
+        ai_da_device=ai_da_device,
+        ai_da_blend=ai_da_blend,
     )
     gc.collect()
 
@@ -1414,6 +1460,8 @@ def run_two_nest_pipeline(
         mem_profile_every=mem_profile_every,
         pbl_last=pbl_last,
         cy46_physics=cy46_physics,
+        da_engine=da_engine,
+        enable_ai_qc=enable_ai_qc,
     )
     if not (int(ensemble_members) > 0 and ens_dom_key == "d2"):
         del iau_d2
@@ -1441,7 +1489,20 @@ def run_two_nest_pipeline(
     gc.collect()
     logger.info("[d3] Initial conditions ready in %.2fs", time.perf_counter() - t_ic3)
     st_d3, sf_d3, iau_d3, da_metrics = _run_d3_da(
-        d3_spec, st_d3, sf_d3, hs_d3, ss_d3, init_dt, obs_dir, enable_da
+        d3_spec,
+        st_d3,
+        sf_d3,
+        hs_d3,
+        ss_d3,
+        init_dt,
+        obs_dir,
+        enable_da,
+        da_engine=da_engine,
+        enable_ai_qc=enable_ai_qc,
+        ai_da_checkpoint=ai_da_checkpoint,
+        ai_qc_checkpoint=ai_qc_checkpoint,
+        ai_da_device=ai_da_device,
+        ai_da_blend=ai_da_blend,
     )
     gc.collect()
     if da_d2:
@@ -1479,6 +1540,8 @@ def run_two_nest_pipeline(
         mem_profile_every=mem_profile_every,
         pbl_last=pbl_last,
         cy46_physics=cy46_physics,
+        da_engine=da_engine,
+        enable_ai_qc=enable_ai_qc,
     )
 
     if enable_da and obs_dir is not None and da_metrics.get("verify_bg"):
@@ -1590,6 +1653,12 @@ def run_three_nest_pipeline(
     mem_profile_every: int = 0,
     pbl_last: bool = False,
     cy46_physics: bool = False,
+    da_engine: str = "classical",
+    enable_ai_qc: bool = False,
+    ai_da_checkpoint: Optional[Path | str] = None,
+    ai_qc_checkpoint: Optional[Path | str] = None,
+    ai_da_device: str = "auto",
+    ai_da_blend: float = 1.0,
 ) -> Dict[str, Any]:
     """Run coupled global D1 (0.25 deg) -> regional D2 (7.5 km) -> D3 (2.5 km Benelux+DE default) pipeline with NEMO+SI3 & 3D diagnostics."""
     t0_pipe = time.perf_counter()
@@ -1653,7 +1722,20 @@ def run_three_nest_pipeline(
 
     # 1. Global D1 -> balanced 3D-Var/4D-FGAT + coupled NEMO+SI3 -> LBCs for Europe D2
     st_d1, sf_d1, iau_d1, da_d1 = _run_d3_da(
-        d1_spec, st_d1, sf_d1, hs_d1, ss_d1, init_dt, obs_dir, enable_da
+        d1_spec,
+        st_d1,
+        sf_d1,
+        hs_d1,
+        ss_d1,
+        init_dt,
+        obs_dir,
+        enable_da,
+        da_engine=da_engine,
+        enable_ai_qc=enable_ai_qc,
+        ai_da_checkpoint=ai_da_checkpoint,
+        ai_qc_checkpoint=ai_qc_checkpoint,
+        ai_da_device=ai_da_device,
+        ai_da_blend=ai_da_blend,
     )
     res_d1 = run_domain_forecast(
         d1_spec,
@@ -1686,6 +1768,8 @@ def run_three_nest_pipeline(
         mem_profile_every=mem_profile_every,
         pbl_last=pbl_last,
         cy46_physics=cy46_physics,
+        da_engine=da_engine,
+        enable_ai_qc=enable_ai_qc,
     )
     del iau_d1
     if not (int(ensemble_members) > 0 and ens_dom_key == "d1"):
@@ -1712,7 +1796,20 @@ def run_three_nest_pipeline(
     )
     logger.info("[d2] Initial conditions ready in %.2fs", time.perf_counter() - t_ic2)
     st_d2, sf_d2, iau_d2, da_d2 = _run_d3_da(
-        d2_spec, st_d2, sf_d2, hs_d2, ss_d2, init_dt, obs_dir, enable_da
+        d2_spec,
+        st_d2,
+        sf_d2,
+        hs_d2,
+        ss_d2,
+        init_dt,
+        obs_dir,
+        enable_da,
+        da_engine=da_engine,
+        enable_ai_qc=enable_ai_qc,
+        ai_da_checkpoint=ai_da_checkpoint,
+        ai_qc_checkpoint=ai_qc_checkpoint,
+        ai_da_device=ai_da_device,
+        ai_da_blend=ai_da_blend,
     )
     lbc_d2_interp = LBCInterpolator(lbc_d2_dir, d2_spec.name)
     res_d2 = run_domain_forecast(
@@ -1747,6 +1844,8 @@ def run_three_nest_pipeline(
         mem_profile_every=mem_profile_every,
         pbl_last=pbl_last,
         cy46_physics=cy46_physics,
+        da_engine=da_engine,
+        enable_ai_qc=enable_ai_qc,
     )
     del iau_d2
     if not (int(ensemble_members) > 0 and ens_dom_key == "d2"):
@@ -1775,7 +1874,20 @@ def run_three_nest_pipeline(
     logger.info("[d3] Initial conditions ready in %.2fs", time.perf_counter() - t_ic3)
 
     st_d3, sf_d3, iau_d3, da_metrics = _run_d3_da(
-        d3_spec, st_d3, sf_d3, hs_d3, ss_d3, init_dt, obs_dir, enable_da
+        d3_spec,
+        st_d3,
+        sf_d3,
+        hs_d3,
+        ss_d3,
+        init_dt,
+        obs_dir,
+        enable_da,
+        da_engine=da_engine,
+        enable_ai_qc=enable_ai_qc,
+        ai_da_checkpoint=ai_da_checkpoint,
+        ai_qc_checkpoint=ai_qc_checkpoint,
+        ai_da_device=ai_da_device,
+        ai_da_blend=ai_da_blend,
     )
     if da_d1:
         da_metrics["d1"] = da_d1
@@ -1815,6 +1927,8 @@ def run_three_nest_pipeline(
         mem_profile_every=mem_profile_every,
         pbl_last=pbl_last,
         cy46_physics=cy46_physics,
+        da_engine=da_engine,
+        enable_ai_qc=enable_ai_qc,
     )
 
     if enable_da and obs_dir is not None and da_metrics.get("verify_bg"):
@@ -1949,6 +2063,12 @@ def _execute_standalone_lam_run(
     mem_profile_every: int,
     pbl_last: bool,
     cy46_physics: bool,
+    da_engine: str = "classical",
+    enable_ai_qc: bool = False,
+    ai_da_checkpoint: Optional[Path | str] = None,
+    ai_qc_checkpoint: Optional[Path | str] = None,
+    ai_da_device: str = "auto",
+    ai_da_blend: float = 1.0,
     extra_manifest: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     out_root = layout["run_dir"]
@@ -1956,7 +2076,20 @@ def _execute_standalone_lam_run(
     cyc_dir = layout["restarts"]
 
     st_lam, sf_lam, iau_lam, da_metrics = _run_d3_da(
-        lam_spec, st_lam, sf_lam, hs_lam, ss_lam, init_dt, obs_dir, enable_da
+        lam_spec,
+        st_lam,
+        sf_lam,
+        hs_lam,
+        ss_lam,
+        init_dt,
+        obs_dir,
+        enable_da,
+        da_engine=da_engine,
+        enable_ai_qc=enable_ai_qc,
+        ai_da_checkpoint=ai_da_checkpoint,
+        ai_qc_checkpoint=ai_qc_checkpoint,
+        ai_da_device=ai_da_device,
+        ai_da_blend=ai_da_blend,
     )
     gc.collect()
 
@@ -1995,6 +2128,8 @@ def _execute_standalone_lam_run(
         mem_profile_every=mem_profile_every,
         pbl_last=pbl_last,
         cy46_physics=cy46_physics,
+        da_engine=da_engine,
+        enable_ai_qc=enable_ai_qc,
     )
 
     if enable_da and obs_dir is not None and da_metrics.get("verify_bg"):
@@ -2040,6 +2175,8 @@ def _execute_standalone_lam_run(
         },
         "lam": _domain_manifest_entry(lam_spec, res_lam),
         "da": da_metrics,
+        "da_engine": str(da_engine),
+        "enable_ai_qc": bool(enable_ai_qc),
         "ensemble": ens_summary,
         "cycle_restart_paths": [str(p) for p in res_lam.get("cycle_restart_paths", [])],
         "wall_time_s": wall_total,
@@ -2100,6 +2237,12 @@ def run_era5_hindcast_lam_pipeline(
     mem_profile_every: int = 0,
     pbl_last: bool = False,
     cy46_physics: bool = False,
+    da_engine: str = "classical",
+    enable_ai_qc: bool = False,
+    ai_da_checkpoint: Optional[Path | str] = None,
+    ai_qc_checkpoint: Optional[Path | str] = None,
+    ai_da_device: str = "auto",
+    ai_da_blend: float = 1.0,
 ) -> Dict[str, Any]:
     """Run deterministic ARCO-ERA5 (+ optional ERA5-Land) hindcast LAM (0% AI / 0% ML)."""
     t0_pipe = time.perf_counter()
@@ -2211,6 +2354,12 @@ def run_era5_hindcast_lam_pipeline(
         mem_profile_every=mem_profile_every,
         pbl_last=pbl_last,
         cy46_physics=cy46_physics,
+        da_engine=da_engine,
+        enable_ai_qc=enable_ai_qc,
+        ai_da_checkpoint=ai_da_checkpoint,
+        ai_qc_checkpoint=ai_qc_checkpoint,
+        ai_da_device=ai_da_device,
+        ai_da_blend=ai_da_blend,
         extra_manifest={"era5_land_soil": str(eff_soil_path) if eff_soil_path is not None else None},
     )
 
@@ -2258,6 +2407,12 @@ def run_ecmwf_lbc_lam_pipeline(
     mem_profile_every: int = 0,
     pbl_last: bool = False,
     cy46_physics: bool = False,
+    da_engine: str = "classical",
+    enable_ai_qc: bool = False,
+    ai_da_checkpoint: Optional[Path | str] = None,
+    ai_qc_checkpoint: Optional[Path | str] = None,
+    ai_da_device: str = "auto",
+    ai_da_blend: float = 1.0,
 ) -> Dict[str, Any]:
     """Run KNMI-style standalone LAM (100% Tempest physics/dynamics/DA/NEMO+SI3) with shifted ECMWF LBCs."""
     t0_pipe = time.perf_counter()
@@ -2436,6 +2591,12 @@ def run_ecmwf_lbc_lam_pipeline(
         mem_profile_every=mem_profile_every,
         pbl_last=pbl_last,
         cy46_physics=cy46_physics,
+        da_engine=da_engine,
+        enable_ai_qc=enable_ai_qc,
+        ai_da_checkpoint=ai_da_checkpoint,
+        ai_qc_checkpoint=ai_qc_checkpoint,
+        ai_da_device=ai_da_device,
+        ai_da_blend=ai_da_blend,
     )
 
 
@@ -2922,6 +3083,12 @@ def run_nested_child_lam_pipeline(
     mem_profile_every: int = 0,
     pbl_last: bool = False,
     cy46_physics: bool = True,
+    da_engine: str = "classical",
+    enable_ai_qc: bool = False,
+    ai_da_checkpoint: Optional[Path | str] = None,
+    ai_qc_checkpoint: Optional[Path | str] = None,
+    ai_da_device: str = "auto",
+    ai_da_blend: float = 1.0,
 ) -> Dict[str, Any]:
     """Run a sub-km/LAM child forecast nested directly into a completed parent Tempest .wx1 run."""
     t0_pipe = time.perf_counter()
@@ -3004,5 +3171,11 @@ def run_nested_child_lam_pipeline(
         mem_profile_every=mem_profile_every,
         pbl_last=pbl_last,
         cy46_physics=cy46_physics,
+        da_engine=da_engine,
+        enable_ai_qc=enable_ai_qc,
+        ai_da_checkpoint=ai_da_checkpoint,
+        ai_qc_checkpoint=ai_qc_checkpoint,
+        ai_da_device=ai_da_device,
+        ai_da_blend=ai_da_blend,
         extra_manifest={"parent_run_dir": str(Path(parent_run_dir)), "start_lead_hours": float(start_lead_hours)},
     )

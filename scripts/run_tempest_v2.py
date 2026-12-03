@@ -183,6 +183,44 @@ def main() -> None:
     parser.add_argument("--obs-dir", type=Path, default=PROJECT_ROOT / "data" / "observations")
     parser.add_argument("--download-live", action="store_true", help="Fetch live ECMWF/KNMI/DWD feeds before running")
     parser.add_argument("--enable-da", action="store_true", help="Assimilate KNMI + DWD station obs via Balanced 3D-Var + IAU")
+    parser.add_argument(
+        "--da-engine",
+        type=str,
+        choices=["classical", "ai_4dvar"],
+        default="classical",
+        help="Opt-in Data Assimilation engine: classical (default 0%% AI) or ai_4dvar",
+    )
+    parser.add_argument(
+        "--ai-qc",
+        action="store_true",
+        default=False,
+        help="Opt-in 4-layer QC + trained AIQualityControlNet outlier weighting before assimilation",
+    )
+    parser.add_argument(
+        "--ai-da-checkpoint",
+        type=str,
+        default=None,
+        help="Optional explicit path to trained AI 4D-Var .pt checkpoint",
+    )
+    parser.add_argument(
+        "--ai-qc-checkpoint",
+        type=str,
+        default=None,
+        help="Optional explicit path to trained AI-QC .pt checkpoint",
+    )
+    parser.add_argument(
+        "--ai-da-device",
+        type=str,
+        choices=["auto", "cuda", "cpu"],
+        default="auto",
+        help="Compute device for opt-in AI DA/QC inference",
+    )
+    parser.add_argument(
+        "--ai-da-blend",
+        type=float,
+        default=1.0,
+        help="Optional increment scaling factor in (0, 1] for opt-in AI 4D-Var",
+    )
     parser.add_argument("--enable-ocean-si3", action="store_true", help="Enable coupled NEMO 5.0.2 + SI3 GPU ocean/sea-ice")
     parser.add_argument("--no-ocean-si3", action="store_true", help="Disable coupled NEMO+SI3 even in D1 modes")
     parser.add_argument("--no-3d-diagnostics", action="store_true", help="Disable 3D pressure-level & CAPE/synoptic WX-1 diagnostics")
@@ -326,6 +364,12 @@ def main() -> None:
             mem_profile_every=args.mem_profile_every,
             pbl_last=args.pbl_last,
             cy46_physics=args.cy46_physics,
+            da_engine=args.da_engine,
+            enable_ai_qc=args.ai_qc,
+            ai_da_checkpoint=args.ai_da_checkpoint,
+            ai_qc_checkpoint=args.ai_qc_checkpoint,
+            ai_da_device=args.ai_da_device,
+            ai_da_blend=args.ai_da_blend,
         )
         printable = {
             "mode": "lam_ecmwf_lbc",
@@ -385,6 +429,12 @@ def main() -> None:
             mem_profile_every=args.mem_profile_every,
             pbl_last=args.pbl_last,
             cy46_physics=args.cy46_physics,
+            da_engine=args.da_engine,
+            enable_ai_qc=args.ai_qc,
+            ai_da_checkpoint=args.ai_da_checkpoint,
+            ai_qc_checkpoint=args.ai_qc_checkpoint,
+            ai_da_device=args.ai_da_device,
+            ai_da_blend=args.ai_da_blend,
         )
         printable = {
             "mode": "lam_era5_hindcast",
@@ -440,6 +490,12 @@ def main() -> None:
             mem_profile_every=args.mem_profile_every,
             pbl_last=args.pbl_last,
             cy46_physics=args.cy46_physics,
+            da_engine=args.da_engine,
+            enable_ai_qc=args.ai_qc,
+            ai_da_checkpoint=args.ai_da_checkpoint,
+            ai_qc_checkpoint=args.ai_qc_checkpoint,
+            ai_da_device=args.ai_da_device,
+            ai_da_blend=args.ai_da_blend,
         )
         printable = {
             "mode": "lam_nested",
@@ -493,6 +549,12 @@ def main() -> None:
             mem_profile_every=args.mem_profile_every,
             pbl_last=args.pbl_last,
             cy46_physics=args.cy46_physics,
+            da_engine=args.da_engine,
+            enable_ai_qc=args.ai_qc,
+            ai_da_checkpoint=args.ai_da_checkpoint,
+            ai_qc_checkpoint=args.ai_qc_checkpoint,
+            ai_da_device=args.ai_da_device,
+            ai_da_blend=args.ai_da_blend,
         )
         printable = {
             "run_dir": str(summary.get("run_dir")),
@@ -544,6 +606,12 @@ def main() -> None:
             mem_profile_every=args.mem_profile_every,
             pbl_last=args.pbl_last,
             cy46_physics=args.cy46_physics,
+            da_engine=args.da_engine,
+            enable_ai_qc=args.ai_qc,
+            ai_da_checkpoint=args.ai_da_checkpoint,
+            ai_qc_checkpoint=args.ai_qc_checkpoint,
+            ai_da_device=args.ai_da_device,
+            ai_da_blend=args.ai_da_blend,
         )
         printable = {
             "run_dir": str(summary.get("run_dir")),
@@ -591,8 +659,24 @@ def main() -> None:
             da_report["verify_bg"] = verify_against_stations(spec, st_bg, surf_state, hs_m, stn_rows)
             use_iau = not (spec.is_spherical and spec.nz * spec.ny * spec.nx >= 50_000_000)
             ana_st, surf_state, iau_f, vres = run_domain_3dvar(
-                spec, st_bg, surf_state, hs_m, sstatic["lsm"], obs_list, obs_dir=obs_dir_eff, compute_iau=use_iau
+                spec,
+                st_bg,
+                surf_state,
+                hs_m,
+                sstatic["lsm"],
+                obs_list,
+                obs_dir=obs_dir_eff,
+                compute_iau=use_iau,
+                da_engine=args.da_engine,
+                enable_ai_qc=args.ai_qc,
+                ai_da_checkpoint=args.ai_da_checkpoint,
+                ai_qc_checkpoint=args.ai_qc_checkpoint,
+                ai_da_device=args.ai_da_device,
+                ai_da_blend=args.ai_da_blend,
+                valid_time_utc=init_dt,
             )
+            da_report["da_engine"] = str(args.da_engine)
+            da_report["enable_ai_qc"] = bool(args.ai_qc)
             da_report["var3d"] = {"j0": vres.initial_cost_j0, "jf": vres.final_cost_j, "iters": vres.iterations}
             da_report["verify_ana"] = verify_against_stations(spec, ana_st, surf_state, hs_m, stn_rows)
             if iau_f is not None:
@@ -642,6 +726,8 @@ def main() -> None:
         mem_profile_every=args.mem_profile_every,
         pbl_last=args.pbl_last,
         cy46_physics=args.cy46_physics,
+        da_engine=args.da_engine,
+        enable_ai_qc=args.ai_qc,
     )
     print(
         json.dumps(

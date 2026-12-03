@@ -199,6 +199,8 @@ class VarObservationOperator:
         ny, nx, nz = self.spec.ny, self.spec.nx, self.spec.nz
 
         for obs in observations:
+            if not obs.valid:
+                continue
             if self.spec.is_projected and self.spec.projection is not None:
                 ox, oy = self.spec.projection.latlon_to_xy(obs.lat, obs.lon)
                 rx = _bilinear_indices(float(ox), self.spec.x_m)
@@ -228,7 +230,9 @@ class VarObservationOperator:
             ]
             obs.h_weights = h_weights
             obs.valid = True
-            obs.meta = {"gamma_rad": gamma}
+            if obs.meta is None:
+                obs.meta = {}
+            obs.meta["gamma_rad"] = gamma
 
             hs_int = sum(w * self.hs[j, i] for j, i, w in h_weights)
             dz_stn = float(obs.alt_m) - float(hs_int)
@@ -634,7 +638,14 @@ def solve_3dvar_pcg(
         h_xb = hop.evaluate_h(background_fields, obs_list)
 
     y_obs = np.array([o.value for o in obs_list], dtype=np.float64)
-    r_inv = np.array([1.0 / max(1e-9, o.error_variance) for o in obs_list], dtype=np.float64)
+    r_inv = np.array(
+        [
+            (float(o.meta.get("ai_qc_weight", 1.0)) if not o.meta.get("ai_qc_var_scaled", False) else 1.0)
+            / max(1e-9, o.error_variance)
+            for o in obs_list
+        ],
+        dtype=np.float64,
+    )
     d = y_obs - h_xb
 
     if config.bg_check_sigma > 0.0:
