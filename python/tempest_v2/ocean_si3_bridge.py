@@ -390,8 +390,20 @@ class NemoSi3GPUSolver:
                         w_h = np.where(wet & (dist_km < 350.0), 0.75 * np.exp(-0.5 * (dist_km / 150.0) ** 2), 0.0)
                         if not np.any(w_h > 1e-3):
                             continue
-                        t_prof = np.interp(z_t, a_z, a_t[idx_a])
-                        s_prof = np.interp(z_t, a_z, a_s[idx_a])
+                        ft = np.isfinite(a_t[idx_a])
+                        if np.any(ft):
+                            zt_f = a_z[ft]
+                            t_prof = np.interp(z_t, zt_f, a_t[idx_a][ft], left=float(a_t[idx_a][ft][0]), right=float(a_t[idx_a][ft][-1]))
+                            t_prof = np.where(z_t <= float(zt_f[-1]) + 25.0, t_prof, np.nan)
+                        else:
+                            t_prof = np.full_like(z_t, np.nan)
+                        fs = np.isfinite(a_s[idx_a])
+                        if np.any(fs):
+                            zs_f = a_z[fs]
+                            s_prof = np.interp(z_t, zs_f, a_s[idx_a][fs], left=float(a_s[idx_a][fs][0]), right=float(a_s[idx_a][fs][-1]))
+                            s_prof = np.where(z_t <= float(zs_f[-1]) + 25.0, s_prof, np.nan)
+                        else:
+                            s_prof = np.full_like(z_t, np.nan)
                         for k in range(self.nz):
                             if np.isfinite(t_prof[k]) and 271.0 <= t_prof[k] <= 310.0:
                                 active_k = wet & (z_w[k] < self.bathy_m)

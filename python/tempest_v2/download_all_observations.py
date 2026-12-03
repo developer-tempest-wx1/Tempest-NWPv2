@@ -157,7 +157,9 @@ def run_observation_ingest_pipeline(
     # 2. Upper-Air Soundings (upperair/)
     print("\n[2/4] Ingesting Upper-Air Soundings & Radiosondes (upperair/)...")
     try:
-        sonde_count = ingest_radiosonde_soundings(upperair_dir, da_hours=da_hours)
+        sonde_count = ingest_radiosonde_soundings(
+            upperair_dir, da_hours=da_hours, target_time_utc=target_time_utc, domain_bbox=domain_bbox
+        )
         counts["radiosonde_levels"] = sonde_count
     except Exception as e:
         logger.warning("Radiosonde ingest notice: %s", e)
@@ -199,7 +201,12 @@ def run_observation_ingest_pipeline(
     # 3. Satellites (satellite/)
     print("\n[3/4] Ingesting Spaceborne Constellations: EUMETSAT, NOAA, JMA (satellite/)...")
     try:
-        mtg_amv, ascat_winds = ingest_eumetsat_meteosat_and_ascat(satellite_dir / "eumetsat.wx1", da_hours=da_hours)
+        mtg_amv, ascat_winds = ingest_eumetsat_meteosat_and_ascat(
+            satellite_dir / "eumetsat.wx1",
+            da_hours=da_hours,
+            target_time_utc=target_time_utc,
+            domain_bbox=domain_bbox,
+        )
         counts["eumetsat_mtg_amv"] = mtg_amv
         counts["eumetsat_ascat_winds"] = ascat_winds
     except Exception as e:
@@ -232,19 +239,32 @@ def run_observation_ingest_pipeline(
 
     # 4. Marine Ingestion (marine/)
     print("\n[4/4] Ingesting Marine Buoys & Oceanic Platforms (marine/)...")
-    marine_obs_file = marine_dir / "marine_buoy_obs.wx1"
     try:
         from tempest_v2.ingest_marine import ingest_full_marine_observations
-        marine_res = ingest_full_marine_observations(marine_dir)
+        marine_res = ingest_full_marine_observations(
+            marine_dir,
+            target_time_utc=target_time_utc,
+            domain_bbox=domain_bbox,
+            da_hours=da_hours,
+        )
         counts["marine_buoys"] = int(marine_res.get("n_surface_buoys", 0))
+        counts["cmems_marine_platforms"] = int(marine_res.get("cmems_surface_platforms", 0))
+        counts["cmems_ocean_profiles"] = int(marine_res.get("cmems_ocean_profiles", 0))
         counts["argo_floats"] = int(marine_res.get("n_argo_profiles_with_data", 0))
-        print(f"  - Buoys with pressure: {marine_res.get('n_buoy_pressure', 0)} | with SST: {marine_res.get('n_buoy_sst', 0)} "
-              f"| Argo inventory: {marine_res.get('n_argo_inventory', 0)} | Argo profiles downloaded: {counts['argo_floats']}")
+        counts["dart_raw_only_not_assimilated"] = int(marine_res.get("n_dart_buoys", 0))
+        print(
+            f"  - Surface marine: {counts['marine_buoys']} (CMEMS 013_030: {counts['cmems_marine_platforms']}) "
+            f"| with pressure: {marine_res.get('n_buoy_pressure', 0)} | with SST: {marine_res.get('n_buoy_sst', 0)} "
+            f"| 3D Ocean T/S profiles: {counts['argo_floats']} (CMEMS: {counts['cmems_ocean_profiles']})"
+        )
     except Exception as e:
         # No stale cache fallback: an empty marine feed is better than old data in a new analysis.
         logger.warning("Live marine ingest failed: %s. Marine feed is EMPTY for this run.", e)
         counts["marine_buoys"] = 0
+        counts["cmems_marine_platforms"] = 0
+        counts["cmems_ocean_profiles"] = 0
         counts["argo_floats"] = 0
+        counts["dart_raw_only_not_assimilated"] = 0
 
     # 4b. Cryosphere: EUMETSAT OSI-SAF Sea Ice Concentration & Thickness (OSI-401-d / MET Norway)
     print("  - Ingesting EUMETSAT OSI-SAF operational daily Sea-Ice concentration & thickness...")

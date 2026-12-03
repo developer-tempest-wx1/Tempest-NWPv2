@@ -543,6 +543,8 @@ class Var3DConfig:
     sigma_soil_t: float = 1.2
     sigma_soil_m: float = 0.03
     bg_check_sigma: float = 5.0
+    huber_varqc_delta: float = 3.0
+    huber_varqc_outer_loops: int = 2
     use_balance: bool = True
     iau_window_sec: float = 1800.0
 
@@ -674,7 +676,19 @@ def solve_3dvar_pcg(
                 config.bg_check_sigma,
             )
 
-    j0 = float(0.5 * np.sum(d * d * r_inv))
+    r_inv_base = r_inv.copy()
+    delta_huber = float(getattr(config, "huber_varqc_delta", 0.0))
+    use_huber = delta_huber > 0.0 and int(getattr(config, "huber_varqc_outer_loops", 1)) > 1
+
+    def _huber_cost_o(residuals: np.ndarray) -> float:
+        if not use_huber:
+            return float(0.5 * np.sum(residuals * residuals * r_inv_base))
+        z_norm = np.abs(residuals) * np.sqrt(r_inv_base)
+        return float(
+            np.sum(np.where(z_norm <= delta_huber, 0.5 * z_norm * z_norm, delta_huber * (z_norm - 0.5 * delta_huber)))
+        )
+
+    j0 = _huber_cost_o(d)
 
     ctrl_template = {k: np.zeros_like(v, dtype=np.float64) for k, v in background_fields.items()}
     if "pi_p" not in ctrl_template and balance_op is not None:
@@ -687,48 +701,72 @@ def solve_3dvar_pcg(
             return VarStateVec(balance_op.forward(bu_kt_w.fields))
         return _apply_b_u(w_vec, spatial_filter, config, land_mask=land_mask)
 
-    r = hop.apply_adjoint_ht(d * r_inv, obs_list, ctrl_template)
-    z = _apply_b_total(r)
-    p = z.copy()
-    q = r.copy()
+    n_outer = max(1, int(getattr(config, "huber_varqc_outer_loops", 1))) if use_huber else 1
     dx = VarStateVec.zeros_like(ctrl_template)
     w_dual = VarStateVec.zeros_like(ctrl_template)
-
-    rho = r.dot(z)
-    rho0 = max(1e-30, rho)
     iters = 0
 
-    for _ in range(max(1, config.max_iterations)):
-        if math.sqrt(max(0.0, rho) / rho0) < config.tolerance:
-            break
-        hp = hop.evaluate_linear_h(p, obs_list)
-        ht_rinv_hp = hop.apply_adjoint_ht(hp * r_inv, obs_list, ctrl_template)
-
-        a = q.copy()
-        a.axpy(1.0, ht_rinv_hp)
-        denom = p.dot(q) + float(np.sum(hp * hp * r_inv))
-        if denom <= 1e-30:
-            break
-
-        alpha = rho / denom
-        dx.axpy(alpha, p)
-        w_dual.axpy(alpha, q)
-        r.axpy(-alpha, a)
-        iters += 1
-
+    for outer_idx in range(n_outer):
+        r = hop.apply_adjoint_ht(d * r_inv, obs_list, ctrl_template)
         z = _apply_b_total(r)
-        rho_next = r.dot(z)
-        if rho_next <= 0.0 or math.sqrt(rho_next / rho0) < config.tolerance:
-            rho = max(0.0, rho_next)
+        p = z.copy()
+        q = r.copy()
+        dx = VarStateVec.zeros_like(ctrl_template)
+        w_dual = VarStateVec.zeros_like(ctrl_template)
+
+        rho = r.dot(z)
+        rho0 = max(1e-30, rho)
+
+        for _ in range(max(1, config.max_iterations)):
+            if math.sqrt(max(0.0, rho) / rho0) < config.tolerance:
+                break
+            hp = hop.evaluate_linear_h(p, obs_list)
+            ht_rinv_hp = hop.apply_adjoint_ht(hp * r_inv, obs_list, ctrl_template)
+
+            a = q.copy()
+            a.axpy(1.0, ht_rinv_hp)
+            denom = p.dot(q) + float(np.sum(hp * hp * r_inv))
+            if denom <= 1e-30:
+                break
+
+            alpha = rho / denom
+            dx.axpy(alpha, p)
+            w_dual.axpy(alpha, q)
+            r.axpy(-alpha, a)
+            iters += 1
+
+            z = _apply_b_total(r)
+            rho_next = r.dot(z)
+            if rho_next <= 0.0 or math.sqrt(rho_next / rho0) < config.tolerance:
+                rho = max(0.0, rho_next)
+                break
+            beta = rho_next / rho
+            p.xpay(z, beta)
+            q.xpay(r, beta)
+            rho = rho_next
+
+        if not use_huber or outer_idx + 1 >= n_outer:
             break
-        beta = rho_next / rho
-        p.xpay(z, beta)
-        q.xpay(r, beta)
-        rho = rho_next
+
+        h_dx_mid = hop.evaluate_linear_h(dx, obs_list)
+        z_res = np.abs(d - h_dx_mid) * np.sqrt(r_inv_base)
+        downweight_mask = (r_inv_base > 0.0) & (z_res > delta_huber)
+        n_down = int(np.count_nonzero(downweight_mask))
+        if n_down == 0:
+            break
+        w_huber = np.where(downweight_mask, delta_huber / np.maximum(z_res, 1e-12), 1.0)
+        r_inv = r_inv_base * w_huber
+        logger.info(
+            "3D-Var Huber-VarQC IRLS outer=%d downweighted %d/%d observations (|residual| > %.1f sigma)",
+            outer_idx + 1,
+            n_down,
+            len(obs_list),
+            delta_huber,
+        )
 
     h_dx = hop.evaluate_linear_h(dx, obs_list)
     res = d - h_dx
-    j_o = float(0.5 * np.sum(res * res * r_inv))
+    j_o = _huber_cost_o(res)
     j_b = float(0.5 * dx.dot(w_dual))
     j_f = j_o + j_b
 

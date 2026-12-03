@@ -219,6 +219,7 @@ def _load_obs_prefix_from_dir(d: Path, prefix: str) -> Optional[Dict[str, np.nda
         "elev",
         "temp",
         "temperature",
+        "dewp",
         "salinity",
         "depth",
         "u_wind",
@@ -249,6 +250,7 @@ def _load_obs_prefix_from_dir(d: Path, prefix: str) -> Optional[Dict[str, np.nda
         "longitude",
         "elev",
         "temp",
+        "dewp",
         "salinity",
         "depths",
         "u_wind",
@@ -362,12 +364,13 @@ def load_station_obs_wx1(
     ) -> Optional[Tuple[float, float, float]]:
         if not (math.isfinite(lat) and math.isfinite(lon)):
             return None
+        lon_norm = ((float(lon) + 180.0) % 360.0) - 180.0
         if spec.is_projected and spec.projection is not None:
-            xm, ym = spec.projection.latlon_to_xy(lat, lon)
+            xm, ym = spec.projection.latlon_to_xy(lat, lon_norm)
             if not (x_min <= float(xm) <= x_max and y_min <= float(ym) <= y_max):
                 return None
         else:
-            xm, ym = lon, lat
+            xm, ym = (lon_norm % 360.0 if float(spec.x_m[-1]) > 180.0 else lon_norm), lat
         eff_win_h = float(max_window_hours) if window_hours is None else float(window_hours)
         t_off = 0.0
         if ref_ts is not None and math.isfinite(t_epoch) and t_epoch > 1e8:
@@ -395,6 +398,7 @@ def load_station_obs_wx1(
         lons = np.asarray(data["lon"], dtype=np.float64)
         elevs = np.asarray(data.get("elev", np.zeros(n)), dtype=np.float64)
         temps = np.asarray(data.get("temp", np.full(n, np.nan)), dtype=np.float64)
+        dewps = np.asarray(data.get("dewp", np.full(n, np.nan)), dtype=np.float64)
         press = np.asarray(data.get("pressure", np.full(n, np.nan)), dtype=np.float64)
         u_ws = np.asarray(data.get("u_wind", np.full(n, np.nan)), dtype=np.float64)
         v_ws = np.asarray(data.get("v_wind", np.full(n, np.nan)), dtype=np.float64)
@@ -466,9 +470,11 @@ def load_station_obs_wx1(
                 t_val = float("nan")
 
             p_mslp = float(press[idx])
+            p_stn_val = float("nan")
             if math.isfinite(p_mslp) and 92_000.0 <= p_mslp <= 106_500.0:
                 t_col = t_val if math.isfinite(t_val) else 285.0
                 p_stn = p_mslp * math.exp(-GRAVITY_M_S2 * elev / (R_D * t_col))
+                p_stn_val = p_stn
                 obs_list.append(
                     VarObservation(
                         station_id=sid,
@@ -483,6 +489,23 @@ def load_station_obs_wx1(
                 )
             else:
                 p_mslp = float("nan")
+
+            td_val = float(dewps[idx])
+            if math.isfinite(td_val) and 210.0 <= td_val <= 325.0 and (not math.isfinite(t_val) or td_val <= t_val + 0.5):
+                p_ref_q = p_stn_val if math.isfinite(p_stn_val) else 101_325.0
+                qv_sfc = _qsat_water_scalar(td_val, p_ref_q)
+                obs_list.append(
+                    VarObservation(
+                        station_id=sid,
+                        var_type="qv2m",
+                        lat=lat,
+                        lon=lon,
+                        alt_m=elev,
+                        value=qv_sfc,
+                        error_variance=0.0012**2,
+                        time_offset_sec=t_off,
+                    )
+                )
 
             u_v = float(u_ws[idx])
             v_v = float(v_ws[idx])
@@ -532,10 +555,18 @@ def load_station_obs_wx1(
                 )
 
     # 2. Upper-Air Radiosonde & SondeHub vertical soundings (theta_p, u_geo, v_geo, qv at pressure_pa)
-    for provider, prefix in (("radiosonde", "radiosonde_obs"), ("sondehub", "sondehub_soundings")):
+    seen_upper_providers: set[str] = set()
+    for provider, prefix in (
+        ("radiosonde", "radiosonde_obs"),
+        ("sondehub", "sondehub_soundings"),
+        ("sondehub", "sondehub_batch_soundings"),
+    ):
+        if provider in seen_upper_providers:
+            continue
         data = _read_obs_prefix(odir, prefix, valid_time_utc=valid_time_utc, max_window_hours=max_window_hours)
         if data is None or "pressure" not in data:
             continue
+        seen_upper_providers.add(provider)
         n = len(data["lat"])
         lats = np.asarray(data["lat"], dtype=np.float64)
         lons = np.asarray(data["lon"], dtype=np.float64)
@@ -656,6 +687,7 @@ def load_station_obs_wx1(
 
     # 4. Spaceborne AMV & Scatterometer Winds (EUMETSAT MTG, Metop ASCAT, GOES, Himawari)
     sat_sources = (
+        ("eumetsat_amv", "eumetsat_mtg_amv"),
         ("eumetsat_amv", "eumetsat"),
         ("eumetsat_amv", "satellite_eumetsat_meteosat_amv_winds"),
         ("ascat", "eumetsat_ascat"),
@@ -899,6 +931,7 @@ def run_domain_3dvar(
     model_rain_rate_mm_h: Optional[np.ndarray] = None,
     dtheta_dt_mp: Optional[np.ndarray] = None,
     compute_iau: bool = True,
+    huber_varqc_delta: float = 3.0,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray], Optional[Dict[str, np.ndarray]], Var3DResult]:
     """Run balanced 3D-Var / 4D-FGAT + Radar LHN + OSI-SAF cryosphere update and return analysis + IAU forcing."""
     t0_var = time.perf_counter()
@@ -1008,7 +1041,12 @@ def run_domain_3dvar(
         c_bal = BalanceOperator(
             c_spec, c_hs, theta_sfc_ref=theta_sfc_ref, p_sfc_ref=p_sfc_ref, n_ref_hz=n_ref_hz
         )
-        cfg = Var3DConfig(max_iterations=max_iterations, use_balance=True, iau_window_sec=iau_tau_sec)
+        cfg = Var3DConfig(
+            max_iterations=max_iterations,
+            use_balance=True,
+            iau_window_sec=iau_tau_sec,
+            huber_varqc_delta=huber_varqc_delta,
+        )
         logger.info(
             "[%s] Running Multi-Incremental 3D-Var/4D-FGAT | grid=%dx%dx%d -> coarse %dx%dx%d (stride=%d) | obs=%d | fgat=%s",
             spec.name,
@@ -1135,7 +1173,12 @@ def run_domain_3dvar(
         balance_op = BalanceOperator(
             spec, hs, theta_sfc_ref=theta_sfc_ref, p_sfc_ref=p_sfc_ref, n_ref_hz=n_ref_hz
         )
-        cfg = Var3DConfig(max_iterations=max_iterations, use_balance=True, iau_window_sec=iau_tau_sec)
+        cfg = Var3DConfig(
+            max_iterations=max_iterations,
+            use_balance=True,
+            iau_window_sec=iau_tau_sec,
+            huber_varqc_delta=huber_varqc_delta,
+        )
         logger.info(
             "[%s] Running 3D-Var/4D-FGAT | grid=%dx%dx%d | obs=%d | fgat=%s",
             spec.name,

@@ -18,7 +18,7 @@ import datetime
 import logging
 from pathlib import Path
 import re
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 import urllib.request
 import xml.etree.ElementTree as ET
 
@@ -32,6 +32,28 @@ NOAA21_S3_BASE = "https://noaa-nesdis-n21-pds.s3.amazonaws.com"
 GOES18_S3_BASE = "https://noaa-goes18.s3.amazonaws.com"
 GOES16_S3_BASE = "https://noaa-goes16.s3.amazonaws.com"
 HIMAWARI9_S3_BASE = "https://noaa-himawari9.s3.amazonaws.com"
+
+
+def _norm_lon_arr(lon: np.ndarray) -> np.ndarray:
+    return ((np.asarray(lon, dtype=np.float64) + 180.0) % 360.0) - 180.0
+
+
+def _bbox_mask(
+    lat: np.ndarray,
+    lon: np.ndarray,
+    domain_bbox: Optional[Tuple[float, float, float, float]],
+    pad_deg: float = 3.0,
+) -> np.ndarray:
+    if domain_bbox is None or len(domain_bbox) != 4:
+        return np.ones(lat.shape, dtype=bool)
+    lat_min = max(-90.0, float(domain_bbox[0]) - pad_deg)
+    lat_max = min(90.0, float(domain_bbox[1]) + pad_deg)
+    lon_lo = ((float(domain_bbox[2]) + 180.0) % 360.0) - 180.0
+    lon_hi = ((float(domain_bbox[3]) + 180.0) % 360.0) - 180.0
+    m = (lat >= lat_min) & (lat <= lat_max)
+    if 0.0 < (lon_hi - lon_lo) < 180.0 and (lon_lo - pad_deg) >= -180.0 and (lon_hi + pad_deg) <= 180.0:
+        m &= (lon >= (lon_lo - pad_deg)) & (lon <= (lon_hi + pad_deg))
+    return m
 
 
 def parse_satellite_timestamp(identifier: str) -> datetime.datetime | None:
@@ -354,7 +376,72 @@ def get_eumdac_datastore():
         return None
 
 
-def ingest_eumetsat_meteosat_and_ascat(out_wx1: Path, da_hours: float = 6.0) -> Tuple[int, int]:
+def _extract_mtg_amv_epoch(ds: "nc.Dataset", fname: str) -> float:
+    for attr in ("date_time_position", "time_coverage_start", "time_coverage_end"):
+        if hasattr(ds, attr):
+            raw = str(getattr(ds, attr)).strip()
+            if len(raw) >= 14 and raw[:14].isdigit():
+                try:
+                    return datetime.datetime.strptime(raw[:14], "%Y%m%d%H%M%S").replace(
+                        tzinfo=datetime.timezone.utc
+                    ).timestamp()
+                except ValueError:
+                    pass
+    if "wind_time" in ds.variables:
+        try:
+            wt = float(np.ma.filled(ds.variables["wind_time"][:], np.nan))
+            if np.isfinite(wt) and wt > 0:
+                return datetime.datetime(2000, 1, 1, tzinfo=datetime.timezone.utc).timestamp() + wt
+        except Exception:
+            pass
+    m = re.findall(r"(20\d{12})", fname)
+    if m:
+        try:
+            return datetime.datetime.strptime(m[-1], "%Y%m%d%H%M%S").replace(tzinfo=datetime.timezone.utc).timestamp()
+        except ValueError:
+            pass
+    return datetime.datetime.now(datetime.timezone.utc).timestamp()
+
+
+def _extract_ascat_epoch_arr(ds: "nc.Dataset", shape: tuple[int, ...], fname: str) -> np.ndarray:
+    if "time" in ds.variables:
+        t_raw = np.ma.filled(ds.variables["time"][:], np.nan).astype(np.float64)
+        units = str(getattr(ds.variables["time"], "units", "seconds since 1990-01-01 00:00:00"))
+        origin_ts = datetime.datetime(1990, 1, 1, tzinfo=datetime.timezone.utc).timestamp()
+        if "2000-01-01" in units:
+            origin_ts = datetime.datetime(2000, 1, 1, tzinfo=datetime.timezone.utc).timestamp()
+        elif "1970-01-01" in units:
+            origin_ts = 0.0
+        t_ep = np.where(np.isfinite(t_raw) & (t_raw > 0.0), origin_ts + t_raw, np.nan)
+        if np.any(np.isfinite(t_ep)):
+            return t_ep
+    if hasattr(ds, "start_date") and hasattr(ds, "start_time"):
+        try:
+            dt = datetime.datetime.strptime(
+                f"{getattr(ds, 'start_date').strip()} {getattr(ds, 'start_time').strip()}",
+                "%Y-%m-%d %H:%M:%S",
+            ).replace(tzinfo=datetime.timezone.utc)
+            return np.full(shape, dt.timestamp(), dtype=np.float64)
+        except Exception:
+            pass
+    m = re.search(r"(\d{8})_(\d{6})", fname)
+    if m:
+        try:
+            dt = datetime.datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").replace(
+                tzinfo=datetime.timezone.utc
+            )
+            return np.full(shape, dt.timestamp(), dtype=np.float64)
+        except ValueError:
+            pass
+    return np.full(shape, datetime.datetime.now(datetime.timezone.utc).timestamp(), dtype=np.float64)
+
+
+def ingest_eumetsat_meteosat_and_ascat(
+    out_wx1: Path,
+    da_hours: float = 6.0,
+    target_time_utc: Optional[datetime.datetime] = None,
+    domain_bbox: Optional[Tuple[float, float, float, float]] = None,
+) -> Tuple[int, int]:
     """Ingests REAL EUMETSAT MTG/Meteosat AMV & Metop ASCAT ocean surface winds.
 
     Connects via official eumdac API using configured credentials.
@@ -368,12 +455,37 @@ def ingest_eumetsat_meteosat_and_ascat(out_wx1: Path, da_hours: float = 6.0) -> 
     n_amv = 0
     n_ascat = 0
 
+    ref_dt = (
+        target_time_utc.replace(tzinfo=datetime.timezone.utc)
+        if (target_time_utc is not None and target_time_utc.tzinfo is None)
+        else (target_time_utc.astimezone(datetime.timezone.utc) if target_time_utc is not None else datetime.datetime.now(datetime.timezone.utc))
+    )
+    half_h = max(1.0, float(da_hours) * 0.5)
+    win_start = ref_dt - datetime.timedelta(hours=half_h)
+    win_end = ref_dt + datetime.timedelta(hours=min(half_h, 2.0))
+
     # 1. MTG FCI Atmospheric Motion Vectors (AMVs)
     mtg_nc = None
     if datastore is not None:
         try:
             col_amv = datastore.get_collection("EO:EUM:DAT:0676")
-            p_amv = col_amv.search().first()
+            prods = list(col_amv.search(dtstart=win_start, dtend=win_end))
+            p_amv = None
+            if prods:
+                # Choose product whose sensing midpoint/start is closest to ref_dt
+                best_dt = float("inf")
+                for p in prods[:12]:
+                    pt = getattr(p, "sensing_start", None)
+                    if pt is not None:
+                        pt_u = pt.replace(tzinfo=datetime.timezone.utc) if pt.tzinfo is None else pt.astimezone(datetime.timezone.utc)
+                        d_s = abs((pt_u - ref_dt).total_seconds())
+                        if d_s < best_dt:
+                            best_dt = d_s
+                            p_amv = p
+                if p_amv is None:
+                    p_amv = prods[0]
+            else:
+                p_amv = col_amv.search().first()
             if p_amv is not None:
                 nc_entries = [e for e in p_amv.entries if str(e).endswith(".nc")]
                 if nc_entries:
@@ -388,32 +500,46 @@ def ingest_eumetsat_meteosat_and_ascat(out_wx1: Path, da_hours: float = 6.0) -> 
         except Exception as e:
             logger.warning("EUMETSAT MTG AMV query error: %s", e)
 
-    if mtg_nc is None:
-        cached_mtg = list(cache_dir.glob("*MTI1+FCI-2-AMV*.nc"))
+    if mtg_nc is None and target_time_utc is None:
+        cached_mtg = sorted(cache_dir.glob("*MTI1+FCI-2-AMV*.nc"))
         if cached_mtg:
-            mtg_nc = cached_mtg[0]
+            mtg_nc = cached_mtg[-1]
 
     if mtg_nc and mtg_nc.exists():
         try:
             ds = nc.Dataset(mtg_nc)
-            u_arr = np.asarray(ds.variables["speed_u_component"][:])
-            v_arr = np.asarray(ds.variables["speed_v_component"][:])
-            p_arr = np.asarray(ds.variables["pressure"][:])      # hPa
-            lat_arr = np.asarray(ds.variables["latitude"][:])
-            lon_arr = np.asarray(ds.variables["longitude"][:])
+            u_arr = np.ma.filled(ds.variables["speed_u_component"][:], np.nan).astype(np.float64)
+            v_arr = np.ma.filled(ds.variables["speed_v_component"][:], np.nan).astype(np.float64)
+            p_arr = np.ma.filled(ds.variables["pressure"][:], np.nan).astype(np.float64)  # hPa
+            lat_arr = np.ma.filled(ds.variables["latitude"][:], np.nan).astype(np.float64)
+            lon_arr = _norm_lon_arr(np.ma.filled(ds.variables["longitude"][:], np.nan))
             qi_var = ds.variables.get("overall_reliability", ds.variables.get("overall_reliability_common_quality_index"))
-            qi_arr = np.asarray(qi_var[:]) if qi_var is not None else None
+            qi_arr = np.ma.filled(qi_var[:], 0.0).astype(np.float64) if qi_var is not None else None
+            t_mtg = _extract_mtg_amv_epoch(ds, mtg_nc.name)
             ds.close()
 
-            mask = (~np.isnan(u_arr)) & (~np.isnan(v_arr)) & (~np.isnan(p_arr)) & (~np.isnan(lat_arr)) & (~np.isnan(lon_arr))
+            mask = (
+                np.isfinite(u_arr)
+                & np.isfinite(v_arr)
+                & np.isfinite(p_arr)
+                & np.isfinite(lat_arr)
+                & np.isfinite(lon_arr)
+                & (np.abs(u_arr) <= 120.0)
+                & (np.abs(v_arr) <= 120.0)
+                & (p_arr >= 50.0)
+                & (p_arr <= 1050.0)
+                & (np.abs(lat_arr) <= 90.0)
+            )
             if qi_arr is not None:
                 mask = mask & (qi_arr >= 70)  # EUMETSAT NWP standard: accept high-confidence AMVs only
+            mask = mask & _bbox_mask(lat_arr, lon_arr, domain_bbox, pad_deg=3.0)
 
             u_v = u_arr[mask].astype(np.float32)
             v_v = v_arr[mask].astype(np.float32)
             p_v = (p_arr[mask] * 100.0).astype(np.float32)  # hPa -> Pa
             lat_v = lat_arr[mask].astype(np.float32)
             lon_v = lon_arr[mask].astype(np.float32)
+            time_v = np.full(len(u_v), t_mtg, dtype=np.float64)
             n_amv = len(u_v)
 
             if n_amv > 0:
@@ -433,6 +559,7 @@ def ingest_eumetsat_meteosat_and_ascat(out_wx1: Path, da_hours: float = 6.0) -> 
                     ("pressure", p_v, "Pa"),
                     ("latitude", lat_v, "degrees_north"),
                     ("longitude", lon_v, "degrees_east"),
+                    ("time", time_v, "seconds_since_epoch"),
                 ]:
                     wx1.write_array(
                         base_dir / f"eumetsat_mtg_amv_{name}.wx1",
@@ -448,45 +575,66 @@ def ingest_eumetsat_meteosat_and_ascat(out_wx1: Path, da_hours: float = 6.0) -> 
         except Exception as e:
             logger.error("Failed to decode MTG netCDF: %s", e)
 
-    # 2. Metop ASCAT Ocean Surface Winds
-    ascat_nc = None
+    # 2. Metop ASCAT Ocean Surface Winds (combine up to 4 orbits in DA window)
+    ascat_files: List[Path] = []
     if datastore is not None:
         try:
             col_ascat = datastore.get_collection("EO:EUM:DAT:METOP:OSI-104")
-            p_asc = col_ascat.search().first()
-            if p_asc is not None:
+            asc_prods = list(col_ascat.search(dtstart=win_start, dtend=win_end))[:4]
+            if not asc_prods:
+                first_p = col_ascat.search().first()
+                if first_p is not None:
+                    asc_prods = [first_p]
+            for p_asc in asc_prods:
                 nc_entries = [e for e in p_asc.entries if str(e).endswith(".nc")]
-                if nc_entries:
-                    dest_file = cache_dir / Path(str(nc_entries[0])).name
-                    if not dest_file.exists() or dest_file.stat().st_size == 0:
-                        logger.info("Downloading live Metop ASCAT product from EUMETSAT Data Store...")
-                        with p_asc.open(nc_entries[0]) as f_in, open(dest_file, "wb") as f_out:
-                            import shutil
-                            shutil.copyfileobj(f_in, f_out)
-                    if dest_file.exists() and dest_file.stat().st_size > 0:
-                        ascat_nc = dest_file
+                if not nc_entries:
+                    continue
+                dest_file = cache_dir / Path(str(nc_entries[0])).name
+                if not dest_file.exists() or dest_file.stat().st_size == 0:
+                    logger.info("Downloading live Metop ASCAT product %s from EUMETSAT Data Store...", dest_file.name)
+                    with p_asc.open(nc_entries[0]) as f_in, open(dest_file, "wb") as f_out:
+                        import shutil
+                        shutil.copyfileobj(f_in, f_out)
+                if dest_file.exists() and dest_file.stat().st_size > 0:
+                    ascat_files.append(dest_file)
         except Exception as e:
             logger.warning("EUMETSAT ASCAT query error: %s", e)
 
-    if ascat_nc is None:
-        cached_ascat = list(cache_dir.glob("OASWC12*.nc"))
+    if not ascat_files and target_time_utc is None:
+        cached_ascat = sorted(cache_dir.glob("OASWC12*.nc"))
         if cached_ascat:
-            ascat_nc = cached_ascat[0]
+            ascat_files = cached_ascat[-2:]
 
-    if ascat_nc and ascat_nc.exists():
+    asc_u_all, asc_v_all, asc_lat_all, asc_lon_all, asc_t_all = [], [], [], [], []
+    for ascat_nc in ascat_files:
         try:
             ds = nc.Dataset(ascat_nc)
-            ws = ds.variables["wind_speed"][:]
-            wd = ds.variables["wind_dir"][:]
-            lats = ds.variables["lat"][:]
-            lons = ds.variables["lon"][:]
+            ws = np.ma.filled(ds.variables["wind_speed"][:], np.nan).astype(np.float64)
+            wd = np.ma.filled(ds.variables["wind_dir"][:], np.nan).astype(np.float64)
+            lats = np.ma.filled(ds.variables["lat"][:], np.nan).astype(np.float64)
+            lons = _norm_lon_arr(np.ma.filled(ds.variables["lon"][:], np.nan))
+            t_arr = _extract_ascat_epoch_arr(ds, ws.shape, ascat_nc.name)
             ds.close()
 
-            mask = (~np.isnan(ws)) & (~np.isnan(wd)) & (~np.isnan(lats)) & (~np.isnan(lons)) & (ws < 100.0)
+            mask = (
+                np.isfinite(ws)
+                & np.isfinite(wd)
+                & np.isfinite(lats)
+                & np.isfinite(lons)
+                & (ws >= 0.0)
+                & (ws < 100.0)
+                & (wd >= 0.0)
+                & (wd <= 360.0)
+                & (np.abs(lats) <= 90.0)
+            )
+            mask = mask & _bbox_mask(lats, lons, domain_bbox, pad_deg=3.0)
+
             ws_v = ws[mask].astype(np.float32)
             wd_v = wd[mask].astype(np.float32)
             lat_v = lats[mask].astype(np.float32)
             lon_v = lons[mask].astype(np.float32)
+            t_v = t_arr[mask].astype(np.float64)
+            t_v = np.where(np.isfinite(t_v), t_v, ref_dt.timestamp())
 
             # In EUMETSAT OSI-SAF ASCAT (OSI-104), wind_dir standard_name is "wind_to_direction"
             # (direction towards which the wind is blowing, 0° = North, 90° = East).
@@ -494,38 +642,51 @@ def ingest_eumetsat_meteosat_and_ascat(out_wx1: Path, da_hours: float = 6.0) -> 
             rad = np.deg2rad(wd_v)
             u_v = (ws_v * np.sin(rad)).astype(np.float32)
             v_v = (ws_v * np.cos(rad)).astype(np.float32)
-            n_ascat = len(u_v)
-
-            if n_ascat > 0:
-                base_dir = out_wx1.parent
-                wx1.write_array(
-                    base_dir / "eumetsat_ascat_u_wind.wx1",
-                    u_v,
-                    dataset_id="eumetsat_ascat_u_wind",
-                    variable_path="u_wind",
-                    dimensions=["n_vectors"],
-                    profile="output",
-                    codec="zstd_shuffle",
-                    attributes={"provider": "EUMETSAT OSI SAF", "satellite": "Metop ASCAT", "units": "m/s"},
-                )
-                for name, arr, unit in [
-                    ("v_wind", v_v, "m/s"),
-                    ("latitude", lat_v, "degrees_north"),
-                    ("longitude", lon_v, "degrees_east"),
-                ]:
-                    wx1.write_array(
-                        base_dir / f"eumetsat_ascat_{name}.wx1",
-                        arr,
-                        dataset_id=f"eumetsat_ascat_{name}",
-                        variable_path=name,
-                        dimensions=["n_vectors"],
-                        profile="output",
-                        codec="zstd_shuffle",
-                        attributes={"units": unit},
-                    )
-                logger.info("Saved %d real EUMETSAT ASCAT ocean wind vectors to WX-1: %s", n_ascat, base_dir)
+            if len(u_v) > 0:
+                asc_u_all.append(u_v)
+                asc_v_all.append(v_v)
+                asc_lat_all.append(lat_v)
+                asc_lon_all.append(lon_v)
+                asc_t_all.append(t_v)
         except Exception as e:
-            logger.error("Failed to decode ASCAT netCDF: %s", e)
+            logger.error("Failed to decode ASCAT netCDF %s: %s", ascat_nc.name, e)
+
+    if asc_u_all:
+        u_cat = np.concatenate(asc_u_all)
+        v_cat = np.concatenate(asc_v_all)
+        lat_cat = np.concatenate(asc_lat_all)
+        lon_cat = np.concatenate(asc_lon_all)
+        t_cat = np.concatenate(asc_t_all)
+        n_ascat = len(u_cat)
+        base_dir = out_wx1.parent
+        wx1.write_array(
+            base_dir / "eumetsat_ascat_u_wind.wx1",
+            u_cat,
+            dataset_id="eumetsat_ascat_u_wind",
+            variable_path="u_wind",
+            dimensions=["n_vectors"],
+            profile="output",
+            codec="zstd_shuffle",
+            attributes={"provider": "EUMETSAT OSI SAF", "satellite": "Metop ASCAT", "units": "m/s"},
+        )
+        for name, arr, unit in [
+            ("v_wind", v_cat, "m/s"),
+            ("latitude", lat_cat, "degrees_north"),
+            ("longitude", lon_cat, "degrees_east"),
+            ("time", t_cat, "seconds_since_epoch"),
+        ]:
+            wx1.write_array(
+                base_dir / f"eumetsat_ascat_{name}.wx1",
+                arr,
+                dataset_id=f"eumetsat_ascat_{name}",
+                variable_path=name,
+                dimensions=["n_vectors"],
+                profile="output",
+                codec="zstd_shuffle",
+                attributes={"units": unit},
+            )
+        logger.info("Saved %d real EUMETSAT ASCAT ocean wind vectors across %d orbit(s) to WX-1: %s",
+                    n_ascat, len(asc_u_all), base_dir)
 
     return n_amv, n_ascat
 
