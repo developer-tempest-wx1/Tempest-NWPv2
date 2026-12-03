@@ -783,6 +783,95 @@ def _vertical_map_isobaric_to_klemp(
     return out
 
 
+def _distribute_ecmwf_column_condensate(
+    spec: DomainSpec,
+    hs_m: np.ndarray,
+    state_3d: Dict[str, np.ndarray],
+    tclw_kgm2: Optional[np.ndarray],
+    tciw_kgm2: Optional[np.ndarray],
+    *,
+    theta_sfc_ref: float = 288.15,
+    p_sfc_ref: float = 101_325.0,
+    n_ref_hz: float = 0.01,
+) -> None:
+    """Distribute ECMWF `tclw`/`tciw` column condensate conservatively across moist Klemp layers."""
+    tclw = (
+        np.clip(np.where(np.isfinite(tclw_kgm2), tclw_kgm2, 0.0), 0.0, 10.0)
+        if tclw_kgm2 is not None
+        else np.zeros((spec.ny, spec.nx), dtype=np.float64)
+    )
+    tciw = (
+        np.clip(np.where(np.isfinite(tciw_kgm2), tciw_kgm2, 0.0), 0.0, 10.0)
+        if tciw_kgm2 is not None
+        else np.zeros((spec.ny, spec.nx), dtype=np.float64)
+    )
+    if float(tclw.max()) <= 1e-6 and float(tciw.max()) <= 1e-6:
+        return
+
+    vg = spec.vertical
+    nz, ny, nx = spec.nz, spec.ny, spec.nx
+    hs = np.asarray(hs_m, dtype=np.float64)
+    zeta_s = np.asarray(vg.zeta_s, dtype=np.float64)[:, None, None]
+    b_s = np.asarray(vg.B_s, dtype=np.float64)[:, None, None]
+    db_s = np.asarray(vg.dB_dzeta_s, dtype=np.float64)[:, None, None]
+    dzeta = np.asarray(vg.dzeta, dtype=np.float64)[:, None, None]
+
+    for j0 in range(0, ny, 64):
+        j1 = min(ny, j0 + 64)
+        hs_c = hs[None, j0:j1, :]
+        z_c = zeta_s + b_s * hs_c
+        dz_c = (1.0 + db_s * hs_c) * dzeta
+        z_agl = np.maximum(0.0, z_c - hs_c)
+        ref = VerticalGrid.reference_state(
+            z_c, theta_sfc_k=theta_sfc_ref, p_sfc_pa=p_sfc_ref, brunt_vaisala_hz=n_ref_hz
+        )
+        th = ref["theta_bar"] + state_3d["theta_p"][:, j0:j1, :].astype(np.float64)
+        pi = np.maximum(1e-4, ref["pi_bar"] + state_3d["pi_p"][:, j0:j1, :].astype(np.float64))
+        t_3d = th * pi
+        p_3d = P0_PA * np.power(pi, 1.0 / KAPPA)
+        qv_3d = np.maximum(0.0, state_3d["qv"][:, j0:j1, :].astype(np.float64))
+        rho_3d = p_3d / (R_D * np.maximum(100.0, t_3d * (1.0 + 0.608 * qv_3d)))
+        dm_3d = np.maximum(1e-3, rho_3d * dz_c)
+
+        es_w = 611.2 * np.exp(17.67 * (t_3d - 273.15) / np.maximum(t_3d - 29.65, 1.0))
+        qs_w = 0.62198 * es_w / np.maximum(p_3d - 0.378 * es_w, 10.0)
+        es_i = 611.2 * np.exp(21.8745584 * (t_3d - 273.15) / np.maximum(t_3d - 7.66, 1.0))
+        qs_i = 0.62198 * es_i / np.maximum(p_3d - 0.378 * es_i, 10.0)
+        rh_w = qv_3d / np.maximum(qs_w, 1e-8)
+        rh_i = qv_3d / np.maximum(qs_i, 1e-8)
+        f_liq = np.clip((t_3d - 250.16) / 23.0, 0.0, 1.0) ** 2
+
+        tclw_c = tclw[j0:j1, :][None, :, :]
+        w_liq = np.where(
+            (t_3d > 250.16) & (rh_w > 0.85) & (z_agl >= 40.0) & (p_3d >= 20_000.0),
+            (np.clip(rh_w, 0.85, 1.05) - 0.85) ** 2 * f_liq * dm_3d,
+            0.0,
+        )
+        w_liq_sum = w_liq.sum(axis=0, keepdims=True)
+        use_fb = (tclw_c > 1e-6) & (w_liq_sum <= 1e-12)
+        if np.any(use_fb):
+            w_liq_fb = np.where(
+                (t_3d > 250.16) & (rh_w > 0.75) & (z_agl >= 40.0) & (p_3d >= 60_000.0),
+                (np.clip(rh_w, 0.75, 1.05) - 0.75) ** 2 * f_liq * dm_3d,
+                0.0,
+            )
+            w_liq = np.where(use_fb, w_liq_fb, w_liq)
+            w_liq_sum = w_liq.sum(axis=0, keepdims=True)
+        qc_cap = np.where(use_fb, 1.0e-3, 1.5e-3)
+        qc_c = np.where(w_liq_sum > 1e-12, tclw_c * (w_liq / np.maximum(w_liq_sum, 1e-12)) / dm_3d, 0.0)
+        state_3d["qc"][:, j0:j1, :] = np.clip(qc_c, 0.0, qc_cap).astype(np.float32)
+
+        tciw_c = tciw[j0:j1, :][None, :, :]
+        w_ice = np.where(
+            (t_3d < 273.15) & (rh_i > 0.85) & (p_3d >= 10_000.0),
+            (np.clip(rh_i, 0.85, 1.05) - 0.85) ** 2 * (1.0 - f_liq) * dm_3d,
+            0.0,
+        )
+        w_ice_sum = w_ice.sum(axis=0, keepdims=True)
+        qi_c = np.where(w_ice_sum > 1e-12, tciw_c * (w_ice / np.maximum(w_ice_sum, 1e-12)) / dm_3d, 0.0)
+        state_3d["qi"][:, j0:j1, :] = np.clip(qi_c, 0.0, 8.0e-4).astype(np.float32)
+
+
 def _empty_surface_state_for_spec(spec: DomainSpec) -> Dict[str, np.ndarray]:
     s2 = (spec.ny, spec.nx)
     s4 = (4, spec.ny, spec.nx)
@@ -920,6 +1009,8 @@ def ecmwf_grib_to_domain_state(
     if "sd" in sfc_vars and "m" in str(sfc_vars["sd"][0].attrs.get("units", "")).lower():
         sd_h = sd_h * 1000.0
     sd_h = np.clip(sd_h, 0.0, 2000.0)
+    tclw_h = _get_sfc(("tclw", "clw"), 0.0)
+    tciw_h = _get_sfc(("tciw", "ciw"), 0.0)
 
     hs = np.asarray(hs_m, dtype=np.float64)
     ps_child = msl_h * np.exp(-(GRAVITY_M_S2 * hs) / (R_D * np.maximum(t2m_h, 200.0)))
@@ -942,6 +1033,16 @@ def ecmwf_grib_to_domain_state(
         q2m_h=q2m_ic,
         u10_geo_h=u10_geo_h,
         v10_geo_h=v10_geo_h,
+    )
+    _distribute_ecmwf_column_condensate(
+        spec,
+        hs,
+        state_3d,
+        tclw_h,
+        tciw_h,
+        theta_sfc_ref=theta_sfc_ref,
+        p_sfc_ref=p_sfc_ref,
+        n_ref_hz=n_ref_hz,
     )
 
     surf = _empty_surface_state_for_spec(spec)

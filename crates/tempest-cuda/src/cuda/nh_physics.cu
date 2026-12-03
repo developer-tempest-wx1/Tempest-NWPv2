@@ -1736,6 +1736,35 @@ __device__ inline void eval_haratu_lengths_k(
     kh_out = fminf(1000.0f, fmaxf(0.01f, l_h * sqe));
 }
 
+__device__ inline float eval_moist_n2_if(
+    float thk, float thkp, float tk, float tkp, float pk, float pkp,
+    float qvk, float qvkp, float qck, float qckp, float dz_mid
+) {
+    const float thvk = thk * (1.0f + EPS_V_F * qvk);
+    const float thvkp = thkp * (1.0f + EPS_V_F * qvkp);
+    const float n2_dry = (GRAVITY_F / fmaxf(0.5f * (thvk + thvkp), 150.0f)) * ((thvkp - thvk) / dz_mid);
+    const float qc_if = 0.5f * (qck + qckp);
+    if (qc_if <= 1.0e-5f) {
+        return n2_dry;
+    }
+
+    // Durran & Klemp (1982) Eq. (36) saturated Brunt-Vaisala N^2_m inside liquid cloud
+    const float t_m = fmaxf(150.0f, 0.5f * (tk + tkp));
+    const float p_m = fmaxf(1000.0f, 0.5f * (pk + pkp));
+    const float qs_m = qsat_water(t_m, p_m);
+    const float lv_q_rt = (LV0_F * qs_m) / (R_D_F * t_m);
+    const float gamma_m = (GRAVITY_F / CP_D_F) * (1.0f + lv_q_rt)
+                        / (1.0f + EPS_MW_F * LV0_F * lv_q_rt / (CP_D_F * t_m));
+    const float qt_k = qvk + qck;
+    const float qt_kp = qvkp + qckp;
+    const float dtdz = (tkp - tk) / dz_mid;
+    const float dqtdz = (qt_kp - qt_k) / dz_mid;
+    const float n2_moist = (GRAVITY_F / t_m) * (dtdz + gamma_m) * (1.0f + lv_q_rt)
+                         - (GRAVITY_F / (1.0f + 0.5f * (qt_k + qt_kp))) * dqtdz;
+    const float f_cld = fminf(1.0f, (qc_if - 1.0e-5f) / 4.0e-5f);
+    return (1.0f - f_cld) * n2_dry + f_cld * n2_moist;
+}
+
 __global__ void nh_pbl_scalar_kernel(
     NhGridConfig cfg,
     NhPhysicsConfig pcfg,
@@ -1743,6 +1772,7 @@ __global__ void nh_pbl_scalar_kernel(
     double dt_s,
     const float* u, const float* v, float* pip,
     const float* lsm, const float* shf, const float* lhf, const float* ustar,
+    const float* rad_dth_dt,
     float* thp, float* qv, float* qc, const float* qr, float* qi, const float* qs, const float* qg,
     float* tke, float* pblh,
     float* mu_scratch, float* kh_scratch, double* tri_c, double* tri_d
@@ -1904,8 +1934,10 @@ __global__ void nh_pbl_scalar_kernel(
             if (use_haratu) {
                 const float dudz = (uk_nxt - uk_cur) / dz_mid;
                 const float dvdz = (vk_nxt - vk_cur) / dz_mid;
+                const float qck_h = (cfg.has_moist && qc) ? fmaxf(0.0f, qc[idx_k]) : 0.0f;
+                const float qckp_h = (cfg.has_moist && qc) ? fmaxf(0.0f, qc[idx_kp]) : 0.0f;
                 s2_up_e = dudz * dudz + dvdz * dvdz;
-                n2_up_e = (GRAVITY_F / fmaxf(0.5f * (thvk + thvkp), 150.0f)) * ((thvkp - thvk) / dz_mid);
+                n2_up_e = eval_moist_n2_if(thk, thkp, tk, tkp, pk, pkp, qvk, qvkp, qck_h, qckp_h, dz_mid);
                 const float e_if = 0.5f * (fmaxf(1.0e-4f, tke[idx_k]) + fmaxf(1.0e-4f, tke[idx_kp]));
                 float lh_tmp = 1.0f;
                 eval_haratu_lengths_k(z_if, hpbl, p_if, e_if, n2_up_e, wtv0, ustar_v, wstar,
@@ -1982,7 +2014,20 @@ __global__ void nh_pbl_scalar_kernel(
                 lm_cell = fmaxf(1.0f, 0.5f * (lm_dn_e + lm_up_e));
                 w_casc_cell = 0.5f * (wcasc_dn_e + wcasc_up_e);
             }
-            const float prod_pos = fminf(2.0f, fmaxf(0.0f, p_shear) + fmaxf(0.0f, p_buoy) + w_casc_cell);
+            float p_rad_cell = 0.0f;
+            if (cfg.has_moist && qc != nullptr && rad_dth_dt != nullptr && k > 0 && k + 1 < nz) {
+                const float qc_cell = fmaxf(0.0f, qc[idx_k]);
+                const float rad_cool = fmaxf(0.0f, -rad_dth_dt[idx_k]);
+                if (qc_cell > 1.0e-5f && rad_cool > 0.0f) {
+                    // Lock et al. (2000) / Kohler et al. (2011): cloud-top LW radiative cooling drives top-down TKE
+                    const float f_rad_cld = fminf(1.0f, (qc_cell - 1.0e-5f) / 4.0e-5f);
+                    p_rad_cell = fminf(
+                        0.02f,
+                        0.25f * f_rad_cld * (GRAVITY_F / fmaxf(thk, 150.0f)) * rad_cool * fminf(dzk, 250.0f)
+                    );
+                }
+            }
+            const float prod_pos = fminf(2.0f, fmaxf(0.0f, p_shear) + fmaxf(0.0f, p_buoy) + w_casc_cell + p_rad_cell);
             const float sink_buoy = fmaxf(0.0f, -p_buoy);
             // Dissipation l_eps = c_0^2 * l_m (de Rooy et al. 2022 Eq. 27, c_0 = 3.75)
             const float l_eps = C0_SQ_HARATU * lm_cell;
@@ -2034,9 +2079,9 @@ __global__ void nh_pbl_scalar_kernel(
             const float dz_mid = fmaxf(1.0f, z_b - z_a);
             const float qvk = (cfg.has_moist && qv) ? fmaxf(0.0f, qv[idx_k]) : 0.0f;
             const float qvkp = (cfg.has_moist && qv) ? fmaxf(0.0f, qv[idx_kp]) : 0.0f;
-            const float thvk = th_a_l * (1.0f + EPS_V_F * qvk);
-            const float thvkp = th_b * (1.0f + EPS_V_F * qvkp);
-            const float n2_if = (GRAVITY_F / fmaxf(0.5f * (thvk + thvkp), 150.0f)) * ((thvkp - thvk) / dz_mid);
+            const float qck = (cfg.has_moist && qc) ? fmaxf(0.0f, qc[idx_k]) : 0.0f;
+            const float qckp = (cfg.has_moist && qc) ? fmaxf(0.0f, qc[idx_kp]) : 0.0f;
+            const float n2_if = eval_moist_n2_if(th_a_l, th_b, t_a_l, t_b, p_a_l, p_b, qvk, qvkp, qck, qckp, dz_mid);
             const float e_if = 0.5f * (tke[idx_k] + tke[idx_kp]);
             float lm_t, lh_t, km_t, kh_t;
             eval_haratu_lengths_k(z_if, hpbl, 0.5f * (p_a_l + p_b), e_if, n2_if, wtv0, ustar_v, wstar,
@@ -2188,9 +2233,9 @@ __global__ void nh_pbl_scalar_kernel(
             const float dz_mid = fmaxf(1.0f, z_b - z_a);
             const float qvk = (cfg.has_moist && qv) ? fmaxf(0.0f, qv[idx_k]) : 0.0f;
             const float qvkp = (cfg.has_moist && qv) ? fmaxf(0.0f, qv[idx_kp]) : 0.0f;
-            const float thvk = th_a_l * (1.0f + EPS_V_F * qvk);
-            const float thvkp = th_b * (1.0f + EPS_V_F * qvkp);
-            const float n2_if = (GRAVITY_F / fmaxf(0.5f * (thvk + thvkp), 150.0f)) * ((thvkp - thvk) / dz_mid);
+            const float qck = (cfg.has_moist && qc) ? fmaxf(0.0f, qc[idx_k]) : 0.0f;
+            const float qckp = (cfg.has_moist && qc) ? fmaxf(0.0f, qc[idx_kp]) : 0.0f;
+            const float n2_if = eval_moist_n2_if(th_a_l, th_b, t_a_l, t_b, p_a_l, p_b, qvk, qvkp, qck, qckp, dz_mid);
             const float e_if = 0.5f * (tke[idx_k] + tke[idx_kp]);
             float lm_t, lh_t, km_t, kh_t;
             eval_haratu_lengths_k(z_if, hpbl, 0.5f * (p_a_l + p_b), e_if, n2_if, wtv0, ustar_v, wstar,
@@ -3230,6 +3275,7 @@ int32_t nh_cuda_step_physics(NhCudaHandle* h, double dt_s) {
                 h->cfg, h->pcfg, g, dt_s,
                 h->d_u, h->d_v, h->d_pip,
                 h->d_lsm, h->d_shf, h->d_lhf, h->d_ustar,
+                h->pcfg.enable_radiation ? h->d_rad_dth_dt : nullptr,
                 h->d_thp, h->d_qv, h->d_qc, h->d_qr, h->d_qi, h->d_qs, h->d_qg,
                 h->d_tke, h->d_pblh,
                 h->d_div, h->d_q_tmp, h->d_tri_c, h->d_tri_d
