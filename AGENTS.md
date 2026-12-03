@@ -1,9 +1,10 @@
 # AGENTS.md — Tempest-NWP Project Guidelines & Rules
 
-## 1. Absolute Project Directive: 0% AI / 0% Machine Learning
-**CRITICAL RULE: This project is strictly a classical, physics-based Numerical Weather Prediction (NWP) model.**
-* Under NO circumstances may neural networks, deep learning models (GraphCast, ClimaX, Pangu-Weather, FourCastNet, GenCast), ML surrogate models, or data-driven approximations be introduced into the model physics or dynamical core.
-* Every single line of code must be rooted in deterministic atmospheric physics, thermodynamics, classical fluid dynamics (Euler / Navier-Stokes equations), and established numerical analysis.
+## 1. Core Model Physics Directive: 0% AI / 0% ML in Dynamics & Physics (Optional AI DA/QC Only)
+**CRITICAL RULE: Tempest-NWP's dynamical core and physical parameterizations remain strictly a classical, physics-based Numerical Weather Prediction (NWP) model.**
+* Under NO circumstances may neural networks, deep learning models (GraphCast, ClimaX, Pangu-Weather, FourCastNet, GenCast), ML surrogate models, or data-driven approximations be introduced into the **model physics or dynamical core** (atmosphere, land, ocean, or sea-ice time integration).
+* Every line of the dynamical core and physical parameterizations must remain rooted in deterministic atmospheric physics, thermodynamics, classical fluid dynamics (Euler / Navier-Stokes equations), and established numerical analysis.
+* **Explicit Opt-In Exception (Data Assimilation & Quality Control only):** Optional, self-contained **AI 4D-Var Data Assimilation** and **AI Quality Control** modules (including their training/evaluation pipelines) ARE permitted inside `Tempest-NWPv2-kopie` strictly behind explicit opt-in CLI flags (default MUST remain 100% classical deterministic 3D-Var/4D-FGAT + TITAN + Huber-VarQC). Optional AI DA outputs must obey strict SI units, physical positivity/stability bounds, WX-1 provenance, and rigorous out-of-sample chronological verification against classical DA.
 * All implemented equations should be formulated consistently with physical conservation laws. Each production kernel must still be audited for conservation and positivity; do not describe the full model as conservative until verified. Intended invariants include:
   1. Conservation of mass (continuity equation).
   2. Conservation of momentum (Navier-Stokes on a rotating sphere with Coriolis acceleration).
