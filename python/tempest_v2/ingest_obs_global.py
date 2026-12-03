@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import argparse
 import csv
+import datetime
 import gzip
 import io
+import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 import urllib.request
 
 import numpy as np
@@ -26,6 +28,7 @@ import numpy as np
 logger = logging.getLogger("tempest_v2.ingest_obs_global")
 
 NOAA_METAR_URL = "https://aviationweather.gov/data/cache/metars.cache.csv.gz"
+AVIATIONWEATHER_METAR_API = "https://aviationweather.gov/api/data/metar"
 NOAA_NDBC_URL = "https://www.ndbc.noaa.gov/data/latest_obs/latest_obs.txt"
 
 
@@ -41,12 +44,158 @@ class AtmosphericObservation:
     dewpoint_k: Optional[float]
     u_wind_ms: Optional[float]
     v_wind_ms: Optional[float]
+    obs_time_epoch: Optional[float] = None
 
 
-def fetch_global_metars() -> List[AtmosphericObservation]:
-    """Fetches and parses ~5,000 real-time worldwide METAR airport weather reports."""
+def _parse_iso_utc_epoch(raw_ts: Optional[str]) -> Optional[float]:
+    if not raw_ts:
+        return None
+    s = str(raw_ts).strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone(datetime.timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def _fetch_aviationweather_bbox_metars(
+    target_time_utc: datetime.datetime,
+    domain_bbox: Tuple[float, float, float, float],
+) -> List[AtmosphericObservation]:
+    """Fetch historical synoptic-time METAR JSON observations inside `domain_bbox`."""
+    target_dt = (
+        target_time_utc.astimezone(datetime.timezone.utc)
+        if target_time_utc.tzinfo is not None
+        else target_time_utc.replace(tzinfo=datetime.timezone.utc)
+    )
+    lat_min, lat_max, lon_min, lon_max = (
+        max(-90.0, domain_bbox[0] - 0.5),
+        min(90.0, domain_bbox[1] + 0.5),
+        max(-180.0, domain_bbox[2] - 0.5),
+        min(180.0, domain_bbox[3] + 0.5),
+    )
+    url = (
+        f"{AVIATIONWEATHER_METAR_API}?"
+        f"bbox={lat_min:.3f},{lon_min:.3f},{lat_max:.3f},{lon_max:.3f}"
+        f"&date={target_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}&format=json"
+    )
+    logger.info("Fetching cycle-aligned AviationWeather METARs for %s...", target_dt.strftime("%Y-%m-%d %H:%MZ"))
+    req = urllib.request.Request(url, headers={"User-Agent": "Tempest-NWP/1.0"})
+    obs: List[AtmosphericObservation] = []
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            entries = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(entries, list):
+            return []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            sid = str(entry.get("icaoId", "")).strip()
+            try:
+                lat = float(entry["lat"])
+                lon = float(entry["lon"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+                continue
+            try:
+                elev_m = float(entry.get("elev") or 0.0)
+            except (TypeError, ValueError):
+                elev_m = 0.0
+
+            temp_k = None
+            try:
+                if entry.get("temp") is not None:
+                    tc = float(entry["temp"])
+                    if -80.0 <= tc <= 60.0:
+                        temp_k = tc + 273.15
+            except (TypeError, ValueError):
+                pass
+
+            dewp_k = None
+            try:
+                if entry.get("dewp") is not None:
+                    tdc = float(entry["dewp"])
+                    if -80.0 <= tdc <= 50.0:
+                        dewp_k = tdc + 273.15
+            except (TypeError, ValueError):
+                pass
+
+            pressure_pa = None
+            for pkey in ("slp", "altim"):
+                pval_raw = entry.get(pkey)
+                if pval_raw is None:
+                    continue
+                try:
+                    ph = float(pval_raw)
+                    if 870.0 <= ph <= 1070.0:
+                        pressure_pa = ph * 100.0
+                        break
+                except (TypeError, ValueError):
+                    pass
+
+            u_ms = None
+            v_ms = None
+            try:
+                wdir_raw = entry.get("wdir")
+                wspd_raw = entry.get("wspd")
+                if wdir_raw is not None and wspd_raw is not None and not isinstance(wdir_raw, str):
+                    wd = float(wdir_raw)
+                    ws_kts = float(wspd_raw)
+                    if 0.0 <= ws_kts <= 150.0 and 0.0 <= wd <= 360.0:
+                        spd_ms = ws_kts * 0.514444
+                        rad = np.radians(wd)
+                        u_ms = float(-spd_ms * np.sin(rad))
+                        v_ms = float(-spd_ms * np.cos(rad))
+            except (TypeError, ValueError):
+                pass
+
+            rt = entry.get("reportTime") or entry.get("obsTime")
+            t_epoch = (
+                float(rt) if isinstance(rt, (int, float)) else _parse_iso_utc_epoch(rt)
+            )
+            obs.append(
+                AtmosphericObservation(
+                    station_id=sid or f"METAR_{len(obs):04d}",
+                    obs_type="METAR",
+                    latitude=lat,
+                    longitude=lon,
+                    elevation_m=elev_m,
+                    pressure_pa=pressure_pa,
+                    temp_k=temp_k,
+                    dewpoint_k=dewp_k,
+                    u_wind_ms=u_ms,
+                    v_wind_ms=v_ms,
+                    obs_time_epoch=t_epoch,
+                )
+            )
+    except Exception as e:
+        logger.warning("Failed cycle-aligned AviationWeather METAR JSON query: %s", e)
+    logger.info("Parsed %d cycle-aligned bbox METAR observations.", len(obs))
+    return obs
+
+
+def fetch_global_metars(
+    target_time_utc: Optional[datetime.datetime] = None,
+    domain_bbox: Optional[Tuple[float, float, float, float]] = None,
+) -> List[AtmosphericObservation]:
+    """Fetches and parses live global METAR reports (plus historical bbox query when `target_time_utc` is in the past)."""
     logger.info("Fetching real-time global METAR cache from %s...", NOAA_METAR_URL)
     req = urllib.request.Request(NOAA_METAR_URL, headers={"User-Agent": "Tempest-NWP/1.0"})
+
+    hist_obs: List[AtmosphericObservation] = []
+    if target_time_utc is not None and domain_bbox is not None:
+        target_dt = (
+            target_time_utc.astimezone(datetime.timezone.utc)
+            if target_time_utc.tzinfo is not None
+            else target_time_utc.replace(tzinfo=datetime.timezone.utc)
+        )
+        if abs((datetime.datetime.now(datetime.timezone.utc) - target_dt).total_seconds()) > 2700.0:
+            hist_obs = _fetch_aviationweather_bbox_metars(target_dt, domain_bbox)
 
     observations = []
     try:
@@ -65,6 +214,7 @@ def fetch_global_metars() -> List[AtmosphericObservation]:
                 continue
 
             try:
+                obs_epoch = _parse_iso_utc_epoch(row[2])
                 lat = float(row[3])
                 lon = float(row[4])
                 temp_c = float(row[5]) if row[5] else None
@@ -72,6 +222,7 @@ def fetch_global_metars() -> List[AtmosphericObservation]:
                 wdir = float(row[7]) if row[7] else None
                 wspd_kts = float(row[8]) if row[8] else None
                 altim_in_hg = float(row[11]) if len(row) > 11 and row[11] else None
+                slp_mb = float(row[12]) if len(row) > 12 and row[12] else None
                 elev_m = float(row[43]) if len(row) > 43 and row[43] else 0.0
 
                 # 1. Quality Control Range Check
@@ -81,14 +232,11 @@ def fetch_global_metars() -> List[AtmosphericObservation]:
                 temp_k = temp_c + 273.15 if temp_c is not None and -80.0 <= temp_c <= 60.0 else None
                 dewpoint_k = dewp_c + 273.15 if dewp_c is not None and -80.0 <= dewp_c <= 50.0 else None
 
-                # InHg to Pascals: 1 inHg = 3386.389 Pa (Altimeter setting / QNH)
-                # Convert QNH to genuine station pressure (p_station) using ICAO standard atmosphere
-                if altim_in_hg is not None and 20.0 <= altim_in_hg <= 33.0:
-                    qnh_pa = altim_in_hg * 3386.389
-                    # ICAO reduction: p_station = QNH * (1 - 0.0065 * h / 288.15)^5.25588
-                    h_stn = max(-500.0, min(9000.0, elev_m))
-                    term = max(0.1, 1.0 - (0.0065 * h_stn) / 288.15)
-                    pressure_pa = qnh_pa * (term ** 5.255877)
+                # Store MSLP [Pa] consistently with KNMI/DWD/WIS2 (`verification.py` performs hydrostatic elevation reduction once).
+                if slp_mb is not None and 870.0 <= slp_mb <= 1070.0:
+                    pressure_pa = slp_mb * 100.0
+                elif altim_in_hg is not None and 25.5 <= altim_in_hg <= 31.6:
+                    pressure_pa = altim_in_hg * 3386.389
                 else:
                     pressure_pa = None
 
@@ -114,6 +262,7 @@ def fetch_global_metars() -> List[AtmosphericObservation]:
                         dewpoint_k=dewpoint_k,
                         u_wind_ms=u_ms,
                         v_wind_ms=v_ms,
+                        obs_time_epoch=obs_epoch,
                     )
                 )
             except (ValueError, IndexError):
@@ -122,8 +271,9 @@ def fetch_global_metars() -> List[AtmosphericObservation]:
     except Exception as e:
         logger.error("Failed to fetch METAR feed: %s", e)
 
-    logger.info("Parsed %d high-quality global METAR observations.", len(observations))
-    return observations
+    merged = hist_obs + observations
+    logger.info("Parsed %d high-quality global METAR observations (%d cycle-aligned).", len(merged), len(hist_obs))
+    return merged
 
 
 def fetch_global_marine_buoys() -> List[AtmosphericObservation]:
@@ -363,6 +513,10 @@ def save_observations_wx1(
     u_winds = np.array([o.u_wind_ms if o.u_wind_ms else np.nan for o in observations], dtype=np.float64)
     v_winds = np.array([o.v_wind_ms if o.v_wind_ms else np.nan for o in observations], dtype=np.float64)
     elevations = np.array([o.elevation_m if o.elevation_m else 0.0 for o in observations], dtype=np.float32)
+    times = np.array(
+        [float(o.obs_time_epoch) if o.obs_time_epoch is not None else np.nan for o in observations],
+        dtype=np.float64,
+    )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -371,14 +525,14 @@ def save_observations_wx1(
             out_path,
             pressures,
             dataset_id="tempest_global_obs",
-            variable_path="surface_pressure",
+            variable_path="pressure",
             dimensions=["n_obs"],
             profile="output",
             codec="zstd_shuffle",
             attributes={
                 "n_observations": str(n_obs),
                 "units": "Pa",
-                "description": "Multi-source global real-time surface observations (METAR + Buoys)",
+                "description": "Multi-source global real-time surface observations (METAR/Buoy MSLP)",
             },
         )
         # Accompanying arrays
@@ -390,6 +544,7 @@ def save_observations_wx1(
             ("u_wind", u_winds, "m/s"),
             ("v_wind", v_winds, "m/s"),
             ("elev", elevations, "m"),
+            ("time", times, "seconds_since_epoch"),
         ]:
             v_path = out_path.with_name(f"{base}_{name}.wx1")
             wx1.write_array(
@@ -413,6 +568,7 @@ def save_observations_wx1(
             temps=temps,
             u_winds=u_winds,
             v_winds=v_winds,
+            times=times,
         )
         logger.info("Saved observations to compressed fallback archive %s.npz", out_path)
 

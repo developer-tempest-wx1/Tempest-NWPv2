@@ -24,7 +24,9 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 from typing import Optional, Tuple
+import urllib.parse
 import urllib.request
 
 import netCDF4 as nc
@@ -36,6 +38,11 @@ logger = logging.getLogger("tempest_v2.ingest_knmi_observations")
 KNMI_API_BASE = "https://api.dataplatform.knmi.nl/open-data/v1"
 DATASET_NAME = "10-minute-in-situ-meteorological-observations"
 DATASET_VERSION = "1.0"
+# Official public anonymous key published at https://developer.dataplatform.knmi.nl/open-data-api (valid through 2027-08-01).
+KNMI_OPEN_DATA_ANONYMOUS_KEY = (
+    "eyJvcmciOiI1ZTU1NGUxOTI3NGE5NjAwMDEyYTNlYjEiLCJpZCI6IjUzYTg1ZDBhMmQ5YzRkYzJiYWNlNzQ4NTQ2Zjk4ODExIiwiaCI6Im11cm11cjEyOCJ9"
+)
+_KNMI_FILE_TS_RE = re.compile(r"_(\d{12})\.nc$")
 
 # Official KNMI Automatic Weather Station catalogue (WMO IDs and coordinates)
 KNMI_STATIONS = {
@@ -79,18 +86,24 @@ KNMI_STATIONS = {
 }
 
 
-def get_knmi_api_key(explicit_key: Optional[str] = None) -> Optional[str]:
-    """Retrieves KNMI API key from CLI flag, environment, or config file."""
+def get_knmi_api_key(
+    explicit_key: Optional[str] = None,
+    *,
+    allow_anonymous_fallback: bool = True,
+) -> Optional[str]:
+    """Retrieves KNMI API key from CLI flag, environment, config file, or official public fallback."""
     if explicit_key:
         return explicit_key.strip()
-    if "KNMI_API_KEY" in os.environ:
+    if "KNMI_API_KEY" in os.environ and os.environ["KNMI_API_KEY"].strip():
         return os.environ["KNMI_API_KEY"].strip()
 
     # Check ~/.knmi/api_key
     home_key = Path.home() / ".knmi" / "api_key"
     if home_key.exists():
         try:
-            return home_key.read_text().strip()
+            key = home_key.read_text().strip()
+            if key:
+                return key
         except Exception:
             pass
 
@@ -98,32 +111,98 @@ def get_knmi_api_key(explicit_key: Optional[str] = None) -> Optional[str]:
     local_key = Path("config/knmi_api_key.txt")
     if local_key.exists():
         try:
-            return local_key.read_text().strip()
+            key = local_key.read_text().strip()
+            if key:
+                return key
         except Exception:
             pass
+
+    if allow_anonymous_fallback:
+        logger.info("No local KNMI API key configured; using official public anonymous Open Data key.")
+        return KNMI_OPEN_DATA_ANONYMOUS_KEY
 
     return None
 
 
-def fetch_latest_knmi_file_url(api_key: str) -> Tuple[Optional[str], Optional[str]]:
-    """Queries KNMI Open Data API for the most recent 10-minute observation file."""
-    url = f"{KNMI_API_BASE}/datasets/{DATASET_NAME}/versions/{DATASET_VERSION}/files?maxKeys=5&orderBy=created&sorting=desc"
+def _parse_knmi_filename_utc(fname: str) -> Optional[datetime.datetime]:
+    """Parse UTC timestamp from `KMDS__OPER_P___10M_OBS_L2_YYYYMMDDHHMM.nc`."""
+    m = _KNMI_FILE_TS_RE.search(fname.strip())
+    if m is None:
+        return None
+    try:
+        return datetime.datetime.strptime(m.group(1), "%Y%m%d%H%M").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
+
+
+def fetch_latest_knmi_file_url(
+    api_key: str,
+    *,
+    target_time_utc: Optional[datetime.datetime] = None,
+    max_keys: int = 48,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Queries KNMI Open Data API for the 10-minute observation NetCDF closest to `target_time_utc` (or latest)."""
+    base_files_url = f"{KNMI_API_BASE}/datasets/{DATASET_NAME}/versions/{DATASET_VERSION}/files"
+    url = f"{base_files_url}?maxKeys={int(max_keys)}&orderBy=created&sorting=desc"
     headers = {"Authorization": api_key, "User-Agent": "Tempest-NWP/1.0"}
     req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=12) as resp:
             data = json.loads(resp.read().decode("utf-8"))
 
-        files = data.get("files", [])
+        files = list(data.get("files", []))
         if not files:
             logger.warning("No files returned by KNMI Open Data API.")
             return None, None
 
-        latest = files[0]
-        fname = latest.get("filename")
+        fname = files[0].get("filename")
+        if target_time_utc is not None:
+            target_dt = (
+                target_time_utc.astimezone(datetime.timezone.utc)
+                if target_time_utc.tzinfo is not None
+                else target_time_utc.replace(tzinfo=datetime.timezone.utc)
+            )
+            parsed = [
+                (abs((fdt - target_dt).total_seconds()), fdt, entry.get("filename"))
+                for entry in files
+                for fdt in (_parse_knmi_filename_utc(str(entry.get("filename", ""))),)
+                if fdt is not None and entry.get("filename")
+            ]
+            # If the top 48 recent files (~8h) do not reach back to target_dt, seek around target_dt by filename.
+            if not parsed or min(item[1] for item in parsed) > (target_dt + datetime.timedelta(minutes=15)):
+                seek_dt = target_dt - datetime.timedelta(minutes=20)
+                start_after = f"KMDS__OPER_P___10M_OBS_L2_{seek_dt.strftime('%Y%m%d%H%M')}.nc"
+                seek_url = (
+                    f"{base_files_url}?maxKeys=8"
+                    f"&startAfterFilename={urllib.parse.quote(start_after)}"
+                )
+                try:
+                    with urllib.request.urlopen(urllib.request.Request(seek_url, headers=headers), timeout=12) as resp_s:
+                        seek_files = json.loads(resp_s.read().decode("utf-8")).get("files", [])
+                    for entry in seek_files:
+                        fn_s = entry.get("filename")
+                        fdt_s = _parse_knmi_filename_utc(str(fn_s or ""))
+                        if fdt_s is not None and fn_s:
+                            parsed.append((abs((fdt_s - target_dt).total_seconds()), fdt_s, fn_s))
+                except Exception as exc_seek:
+                    logger.debug("KNMI historical filename seek failed: %s", exc_seek)
+
+            if parsed:
+                parsed.sort(key=lambda item: (item[0], str(item[2])))
+                best_diff_s, best_dt, fname = parsed[0]
+                logger.info(
+                    "Selected KNMI 10-min NetCDF %s (valid %s, offset %.0f min from target %s)",
+                    fname,
+                    best_dt.strftime("%Y-%m-%d %H:%MZ"),
+                    best_diff_s / 60.0,
+                    target_dt.strftime("%Y-%m-%d %H:%MZ"),
+                )
+
+        if not fname:
+            return None, None
 
         # Get temporary download URL
-        dl_req_url = f"{KNMI_API_BASE}/datasets/{DATASET_NAME}/versions/{DATASET_VERSION}/files/{fname}/url"
+        dl_req_url = f"{base_files_url}/{urllib.parse.quote(str(fname))}/url"
         req_dl = urllib.request.Request(dl_req_url, headers=headers)
         with urllib.request.urlopen(req_dl, timeout=12) as resp_dl:
             dl_data = json.loads(resp_dl.read().decode("utf-8"))
@@ -299,8 +378,9 @@ def ingest_knmi_observations(
     out_dir: Path,
     api_key: Optional[str] = None,
     da_hours: float = 6.0,
+    target_time_utc: Optional[datetime.datetime] = None,
 ) -> int:
-    """Ingests real 10-minute in-situ observations from KNMI."""
+    """Ingests real 10-minute in-situ observations from KNMI closest to `target_time_utc` (or latest)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_dir = Path("data/cache/knmi")
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -315,7 +395,7 @@ def ingest_knmi_observations(
         print("  Falling back to open European SYNOP observations for Dutch stations (0% mock data).\n")
         return 0
 
-    download_url, fname = fetch_latest_knmi_file_url(key)
+    download_url, fname = fetch_latest_knmi_file_url(key, target_time_utc=target_time_utc)
     if not download_url or not fname:
         return 0
 

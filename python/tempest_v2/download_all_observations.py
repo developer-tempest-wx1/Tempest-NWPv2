@@ -55,6 +55,8 @@ def download_all_observations(
     notify_topic: Optional[str] = None,
     include_sondehub: bool = True,
     spec_for_radar: Optional[object] = None,
+    target_time_utc: Optional[datetime.datetime] = None,
+    domain_bbox: Optional[Tuple[float, float, float, float]] = None,
 ) -> Path:
     """Top-level pipeline entrypoint: downloads all live observations and returns the run directory."""
     target_base = Path(base_dir) if base_dir is not None else Path("data/observations/runs")
@@ -65,6 +67,8 @@ def download_all_observations(
         notify_topic=notify_topic,
         include_sondehub=include_sondehub,
         spec_for_radar=spec_for_radar,
+        target_time_utc=target_time_utc,
+        domain_bbox=domain_bbox,
     )
     return run_dir
 
@@ -76,10 +80,19 @@ def run_observation_ingest_pipeline(
     notify_topic: str = None,
     include_sondehub: bool = True,
     spec_for_radar: Optional[object] = None,
+    target_time_utc: Optional[datetime.datetime] = None,
+    domain_bbox: Optional[Tuple[float, float, float, float]] = None,
 ) -> Tuple[Path, Dict[str, int]]:
     """Executes the full observation download into structured Zulu subfolders."""
     if zulu_time is None:
         zulu_time = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%MZ")
+    if domain_bbox is None and spec_for_radar is not None and hasattr(spec_for_radar, "lat2d") and hasattr(spec_for_radar, "lon2d"):
+        domain_bbox = (
+            float(spec_for_radar.lat2d.min()),
+            float(spec_for_radar.lat2d.max()),
+            float(spec_for_radar.lon2d.min()),
+            float(spec_for_radar.lon2d.max()),
+        )
 
     run_obs_dir = base_dir / zulu_time
     sfc_dir = run_obs_dir / "sfc"
@@ -103,14 +116,16 @@ def run_observation_ingest_pipeline(
     # 1. Surface Feeds (sfc/)
     print("[1/4] Ingesting Official Surface Weather Observations (sfc/)...")
     try:
-        knmi_count = ingest_knmi_observations(sfc_dir, da_hours=da_hours)
+        knmi_count = ingest_knmi_observations(sfc_dir, da_hours=da_hours, target_time_utc=target_time_utc)
         counts["knmi_sfc"] = knmi_count
     except Exception as e:
         logger.warning("KNMI ingest notice: %s", e)
         counts["knmi_sfc"] = 0
 
     try:
-        dwd_count = ingest_dwd_poi_observations(sfc_dir, da_hours=da_hours)
+        dwd_count = ingest_dwd_poi_observations(
+            sfc_dir, da_hours=da_hours, target_time_utc=target_time_utc, domain_bbox=domain_bbox
+        )
         counts["dwd_poi_sfc"] = dwd_count
     except Exception as e:
         logger.warning("DWD POI ingest notice: %s", e)
@@ -119,7 +134,7 @@ def run_observation_ingest_pipeline(
     try:
         from tempest_v2.ingest_obs_global import fetch_global_metars, save_observations_wx1
         print("  - Fetching 5,000+ real-time worldwide METAR airport weather reports...")
-        metars = fetch_global_metars()
+        metars = fetch_global_metars(target_time_utc=target_time_utc, domain_bbox=domain_bbox)
         if metars:
             metar_out = sfc_dir / "global_metars.wx1"
             save_observations_wx1(metars, metar_out)
@@ -259,6 +274,7 @@ def run_observation_ingest_pipeline(
     # Write manifest
     manifest = {
         "zulu_time": zulu_time,
+        "target_time_utc": target_time_utc.isoformat() if target_time_utc else None,
         "timestamp_iso": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "da_hours": da_hours,
         "elapsed_seconds": elapsed,

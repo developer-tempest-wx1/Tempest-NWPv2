@@ -1179,6 +1179,21 @@ def _run_d3_da(
     return st_d3, sf_d3, iau_d3, da_metrics
 
 
+def _verify_forecast_end(
+    obs_dir: Path | str,
+    spec: DomainSpec,
+    res: Dict[str, Any],
+    hs_m: np.ndarray,
+    init_dt: datetime.datetime,
+    forecast_hours: float,
+) -> Optional[Dict[str, Dict[str, float]]]:
+    end_dt = init_dt + datetime.timedelta(hours=float(forecast_hours))
+    _, stn_rows = load_station_obs_wx1(obs_dir, spec, valid_time_utc=end_dt)
+    if not stn_rows:
+        return None
+    return verify_against_stations(spec, res["state_3d"], res["surf_state"], hs_m, stn_rows)
+
+
 def _domain_manifest_entry(spec: DomainSpec, res: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "domain": spec.name,
@@ -1467,10 +1482,9 @@ def run_two_nest_pipeline(
     )
 
     if enable_da and obs_dir is not None and da_metrics.get("verify_bg"):
-        _, stn_rows = load_station_obs_wx1(obs_dir, d3_spec, valid_time_utc=init_dt)
-        da_metrics["verify_end"] = verify_against_stations(
-            d3_spec, res_d3["state_3d"], res_d3["surf_state"], hs_d3, stn_rows
-        )
+        ve = _verify_forecast_end(obs_dir, d3_spec, res_d3, hs_d3, init_dt, forecast_hours)
+        if ve is not None:
+            da_metrics["verify_end"] = ve
 
     all_cyc_restarts = [str(p) for p in (res_d2.get("cycle_restart_paths", []) + res_d3.get("cycle_restart_paths", []))]
     ens_dir = layout["ensemble"] if layout is not None else (out_root / "ensemble")
@@ -1804,10 +1818,9 @@ def run_three_nest_pipeline(
     )
 
     if enable_da and obs_dir is not None and da_metrics.get("verify_bg"):
-        _, stn_rows = load_station_obs_wx1(obs_dir, d3_spec, valid_time_utc=init_dt)
-        da_metrics["verify_end"] = verify_against_stations(
-            d3_spec, res_d3["state_3d"], res_d3["surf_state"], hs_d3, stn_rows
-        )
+        ve = _verify_forecast_end(obs_dir, d3_spec, res_d3, hs_d3, init_dt, forecast_hours)
+        if ve is not None:
+            da_metrics["verify_end"] = ve
 
     cyc_list = (
         res_d1.get("cycle_restart_paths", [])
@@ -1985,10 +1998,9 @@ def _execute_standalone_lam_run(
     )
 
     if enable_da and obs_dir is not None and da_metrics.get("verify_bg"):
-        _, stn_rows = load_station_obs_wx1(obs_dir, lam_spec, valid_time_utc=init_dt)
-        da_metrics["verify_end"] = verify_against_stations(
-            lam_spec, res_lam["state_3d"], res_lam["surf_state"], hs_lam, stn_rows
-        )
+        ve = _verify_forecast_end(obs_dir, lam_spec, res_lam, hs_lam, init_dt, forecast_hours)
+        if ve is not None:
+            da_metrics["verify_end"] = ve
 
     ens_summary = _run_pipeline_ensemble(
         {"d3": (lam_spec, hs_lam, ss_lam, st_lam, sf_lam, dt_eff, phys_eff, lbc_interp, iau_lam, res_lam)},

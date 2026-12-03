@@ -14,6 +14,7 @@ Strictly 100% classical physics (0% AI / 0% Machine Learning, 0% Mock Data).
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime
 import logging
 from pathlib import Path
@@ -85,12 +86,105 @@ def load_dwd_station_coordinates() -> Dict[str, Tuple[float, float, float]]:
     return stations
 
 
+def _parse_dwd_poi_station_csv(
+    fname: str,
+    lat: float,
+    lon: float,
+    elev: float,
+    ref_dt: datetime.datetime,
+    max_age_h: float,
+    *,
+    pick_closest: bool,
+) -> List[Tuple[float, float, float, float, float, float, float, float]]:
+    """Fetch and decode valid SI rows from a single DWD POI station CSV."""
+    file_url = f"{DWD_POI_BASE}{fname}"
+    try:
+        req_f = urllib.request.Request(file_url, headers={"User-Agent": "Tempest-NWP/1.0"})
+        with urllib.request.urlopen(req_f, timeout=6) as r:
+            lines = r.read().decode("utf-8", errors="ignore").splitlines()
+    except Exception:
+        return []
+
+    if len(lines) < 4:
+        return []
+
+    candidates: List[Tuple[float, float, float, float, float, float, float, float, float]] = []
+    # Line 0: headers, Line 1: units, Line 2: German description, Line 3+: hourly data (newest first)
+    for row in lines[3:35]:
+        parts = row.split(";")
+        if len(parts) < 24:
+            continue
+
+        date_str = parts[0].strip()   # e.g. "03.12.26"
+        time_str = parts[1].strip()   # e.g. "00:00"
+        try:
+            obs_dt = datetime.datetime.strptime(f"{date_str} {time_str}", "%d.%m.%y %H:%M").replace(
+                tzinfo=datetime.timezone.utc
+            )
+        except ValueError:
+            continue
+
+        age_h = abs((obs_dt - ref_dt).total_seconds()) / 3600.0
+        if age_h > max_age_h:
+            continue
+
+        # Temperature at 2m (col 9, Grad C)
+        try:
+            t_str = parts[9].replace(",", ".").strip()
+            t_k = (float(t_str) + 273.15) if (t_str and t_str != "---") else np.nan
+        except ValueError:
+            t_k = np.nan
+        if np.isfinite(t_k) and not (220.0 <= t_k <= 330.0):
+            t_k = np.nan
+
+        # Wind: col 22 (deg), col 23 (km/h)
+        try:
+            wd_str = parts[22].replace(",", ".").strip()
+            ws_str = parts[23].replace(",", ".").strip()
+            if wd_str and ws_str and wd_str != "---" and ws_str != "---":
+                wd = float(wd_str)
+                ws_ms = float(ws_str) / 3.6
+                if 0.0 <= ws_ms <= 75.0 and 0.0 <= wd <= 360.0:
+                    rad = np.radians(wd)
+                    u_val = float(-ws_ms * np.sin(rad))
+                    v_val = float(-ws_ms * np.cos(rad))
+                else:
+                    u_val, v_val = np.nan, np.nan
+            else:
+                u_val, v_val = np.nan, np.nan
+        except ValueError:
+            u_val, v_val = np.nan, np.nan
+
+        # MSLP: col 36 (hPa)
+        try:
+            p_str = parts[36].replace(",", ".").strip() if len(parts) > 36 else "---"
+            p_pa = (float(p_str) * 100.0) if (p_str and p_str != "---") else np.nan
+        except ValueError:
+            p_pa = np.nan
+        if np.isfinite(p_pa) and not (87_000.0 <= p_pa <= 107_000.0):
+            p_pa = np.nan
+
+        if np.isnan(t_k) and np.isnan(p_pa) and np.isnan(u_val):
+            continue
+
+        candidates.append((age_h, lat, lon, elev, p_pa, t_k, u_val, v_val, obs_dt.timestamp()))
+
+    if not candidates:
+        return []
+    if pick_closest:
+        best = min(candidates, key=lambda item: item[0])
+        return [best[1:]]
+    return [c[1:] for c in candidates]
+
+
 def ingest_dwd_poi_observations(
     out_dir: Path,
     max_stations: int = 300,
     da_hours: float = 6.0,
+    target_time_utc: Optional[datetime.datetime] = None,
+    domain_bbox: Optional[Tuple[float, float, float, float]] = None,
 ) -> int:
-    """Downloads live POI CSVs from DWD and writes bit-exact WX-1 containers."""
+    """Downloads live POI CSVs from DWD (prioritized by domain bbox) and writes bit-exact WX-1 containers."""
     out_dir.mkdir(parents=True, exist_ok=True)
     stations_coord = load_dwd_station_coordinates()
 
@@ -106,6 +200,48 @@ def ingest_dwd_poi_observations(
     csv_files = re.findall(r'href=[\"\']([^\"\']+\.csv)[\"\']', html)
     logger.info("Found %d station CSV reports on DWD POI server.", len(csv_files))
 
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    if target_time_utc is not None:
+        ref_dt = (
+            target_time_utc.astimezone(datetime.timezone.utc)
+            if target_time_utc.tzinfo is not None
+            else target_time_utc.replace(tzinfo=datetime.timezone.utc)
+        )
+        max_age_h = max(float(da_hours), 1.0)
+        pick_closest = True
+    else:
+        ref_dt = now_utc
+        max_age_h = max(float(da_hours), 0.75)
+        pick_closest = False
+
+    lat_lo, lat_hi, lon_lo, lon_hi = (
+        (domain_bbox[0] - 0.5, domain_bbox[1] + 0.5, domain_bbox[2] - 0.5, domain_bbox[3] + 0.5)
+        if domain_bbox is not None
+        else (45.0, 58.0, -6.0, 16.0)
+    )
+    in_box: List[Tuple[str, float, float, float]] = []
+    outside_box: List[Tuple[str, float, float, float]] = []
+    for fname in csv_files:
+        stn_id = fname.split("-")[0]
+        if stn_id not in stations_coord:
+            continue
+        lat, lon, elev = stations_coord[stn_id]
+        if lon > 180.0:
+            lon -= 360.0
+        entry = (fname, lat, lon, elev)
+        if lat_lo <= lat <= lat_hi and lon_lo <= lon <= lon_hi:
+            in_box.append(entry)
+        else:
+            outside_box.append(entry)
+
+    target_entries = (in_box + outside_box)[:max_stations]
+    logger.info(
+        "Selected %d DWD POI stations (%d inside target bbox) for target %s.",
+        len(target_entries),
+        min(len(in_box), max_stations),
+        ref_dt.strftime("%Y-%m-%d %H:%MZ"),
+    )
+
     lats_list: list[float] = []
     lons_list: list[float] = []
     elev_list: list[float] = []
@@ -115,85 +251,26 @@ def ingest_dwd_poi_observations(
     v_list: list[float] = []
     time_list: list[float] = []
 
-    now_utc = datetime.datetime.now(datetime.timezone.utc)
-    target_files = csv_files[:max_stations]
-
-    for fname in target_files:
-        stn_id = fname.split("-")[0]
-        if stn_id not in stations_coord:
-            continue
-        lat, lon, elev = stations_coord[stn_id]
-        if lon < 0:
-            lon += 360.0
-
-        file_url = f"{DWD_POI_BASE}{fname}"
-        try:
-            req_f = urllib.request.Request(file_url, headers={"User-Agent": "Tempest-NWP/1.0"})
-            with urllib.request.urlopen(req_f, timeout=5) as r:
-                lines = r.read().decode("utf-8", errors="ignore").splitlines()
-
-            if len(lines) < 4:
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        futures = [
+            pool.submit(
+                _parse_dwd_poi_station_csv,
+                fname,
+                lat,
+                lon,
+                elev,
+                ref_dt,
+                max_age_h,
+                pick_closest=pick_closest,
+            )
+            for fname, lat, lon, elev in target_entries
+        ]
+        for fut in as_completed(futures):
+            try:
+                rows = fut.result()
+            except Exception:
                 continue
-
-            # Line 0: headers, Line 1: units, Line 2: German description, Line 3+: data (newest first)
-            for row in lines[3:8]:
-                parts = row.split(";")
-                if len(parts) < 24:
-                    continue
-
-                date_str = parts[0].strip()   # e.g. "03.11.26"
-                time_str = parts[1].strip()   # e.g. "17:00"
-
-                # Parse timestamp
-                try:
-                    obs_dt = datetime.datetime.strptime(f"{date_str} {time_str}", "%d.%m.%y %H:%M").replace(
-                        tzinfo=datetime.timezone.utc
-                    )
-                    age_h = abs((now_utc - obs_dt).total_seconds()) / 3600.0
-                    if age_h > da_hours:
-                        continue
-                    epoch_sec = obs_dt.timestamp()
-                except ValueError:
-                    epoch_sec = now_utc.timestamp()
-
-                # Temperature at 2m (col 9, Grad C)
-                try:
-                    t_str = parts[9].replace(",", ".").strip()
-                    if t_str != "---" and t_str:
-                        t_k = float(t_str) + 273.15
-                    else:
-                        t_k = np.nan
-                except ValueError:
-                    t_k = np.nan
-
-                # Wind: col 22 (deg), col 23 (km/h)
-                try:
-                    wd_str = parts[22].replace(",", ".").strip()
-                    ws_str = parts[23].replace(",", ".").strip()
-                    if wd_str != "---" and ws_str != "---" and wd_str and ws_str:
-                        wd = float(wd_str)
-                        ws_ms = float(ws_str) / 3.6  # km/h to m/s
-                        rad = np.radians(wd)
-                        u_val = -ws_ms * np.sin(rad)
-                        v_val = -ws_ms * np.cos(rad)
-                    else:
-                        u_val, v_val = np.nan, np.nan
-                except ValueError:
-                    u_val, v_val = np.nan, np.nan
-
-                # MSLP: col 36 (hPa)
-                try:
-                    p_str = parts[36].replace(",", ".").strip() if len(parts) > 36 else "---"
-                    if p_str != "---" and p_str:
-                        p_pa = float(p_str) * 100.0
-                    else:
-                        p_pa = np.nan
-                except ValueError:
-                    p_pa = np.nan
-
-                if np.isnan(t_k) and np.isnan(p_pa) and np.isnan(u_val):
-                    continue
-
+            for lat, lon, elev, p_pa, t_k, u_val, v_val, epoch_sec in rows:
                 lats_list.append(lat)
                 lons_list.append(lon)
                 elev_list.append(elev)
@@ -202,9 +279,6 @@ def ingest_dwd_poi_observations(
                 u_list.append(u_val)
                 v_list.append(v_val)
                 time_list.append(epoch_sec)
-                break  # Ingest the latest observation per station
-        except Exception:
-            continue
 
     n_obs = len(pres_list)
     if n_obs == 0:

@@ -211,6 +211,7 @@ def _load_obs_prefix_from_dir(d: Path, prefix: str) -> Optional[Dict[str, np.nda
 
     all_keys = (
         "pressure",
+        "surface_pressure",
         "lat",
         "lon",
         "latitude",
@@ -270,6 +271,8 @@ def _load_obs_prefix_from_dir(d: Path, prefix: str) -> Optional[Dict[str, np.nda
                         first = next(iter(sds.data_vars))
                         fields[k] = np.asarray(sds[first].values)
 
+    if "pressure" not in fields and "surface_pressure" in fields:
+        fields["pressure"] = fields["surface_pressure"]
     if "lat" not in fields and "latitude" in fields:
         fields["lat"] = fields["latitude"]
     if "lon" not in fields and "longitude" in fields:
@@ -278,6 +281,11 @@ def _load_obs_prefix_from_dir(d: Path, prefix: str) -> Optional[Dict[str, np.nda
         fields["temp"] = fields["temperature"]
     if "lat" not in fields or "lon" not in fields:
         return None
+    dir_dt = _parse_obs_dir_utc(d.name) or _parse_obs_dir_utc(d.parent.name)
+    if dir_dt is not None:
+        fields["_dir_epoch"] = np.array([dir_dt.timestamp()], dtype=np.float64)
+        if "time" not in fields:
+            fields["time"] = np.full(len(fields["lat"]), dir_dt.timestamp(), dtype=np.float64)
     return fields
 
 
@@ -391,7 +399,13 @@ def load_station_obs_wx1(
         u_ws = np.asarray(data.get("u_wind", np.full(n, np.nan)), dtype=np.float64)
         v_ws = np.asarray(data.get("v_wind", np.full(n, np.nan)), dtype=np.float64)
         ssts = np.asarray(data.get("sst", np.full(n, np.nan)), dtype=np.float64)
-        times = np.asarray(data.get("time", np.full(n, np.nan)), dtype=np.float64)
+        raw_times = np.asarray(data.get("time", np.full(n, np.nan)), dtype=np.float64)
+        dir_ep = (
+            float(data["_dir_epoch"][0])
+            if ("_dir_epoch" in data and provider != "marine")
+            else float("nan")
+        )
+        times = np.where(np.isfinite(raw_times) & (raw_times > 1e8), raw_times, dir_ep)
 
         step_sfc = max(1, n // 1500) if provider in ("metar", "global_sfc") and not spec.is_projected else 1
         best_by_loc: Dict[Tuple[float, float], Tuple[float, int, float, float, float]] = {}

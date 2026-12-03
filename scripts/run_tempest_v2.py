@@ -236,6 +236,17 @@ def main() -> None:
     sfc_grib = args.sfc_grib
     pl_grib = args.pl_grib
     obs_dir_eff = args.obs_dir
+
+    init_dt_arg = None
+    if args.init_time:
+        raw_t = datetime.datetime.fromisoformat(args.init_time.strip().replace("Z", "+00:00"))
+        init_dt_arg = raw_t.replace(tzinfo=datetime.timezone.utc) if raw_t.tzinfo is None else raw_t.astimezone(datetime.timezone.utc)
+
+    obs_target_dt = init_dt_arg
+    if obs_target_dt is None and args.mode == "lam_ecmwf_lbc" and args.ic_source != "restart":
+        ref_utc = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=35)
+        obs_target_dt = ref_utc.replace(hour=(ref_utc.hour // 3) * 3, minute=0, second=0, microsecond=0)
+
     if args.download_live:
         if args.mode != "lam_ecmwf_lbc" and args.ic_source == "ecmwf" and (sfc_grib is None or pl_grib is None):
             raw_dir = (args.runs_root / "raw_ecmwf") if args.runs_root is not None else (args.outdir / "raw_ecmwf")
@@ -262,6 +273,7 @@ def main() -> None:
                 da_hours=6.0,
                 include_sondehub=True,
                 spec_for_radar=radar_target_spec,
+                target_time_utc=obs_target_dt,
             )
 
     use_ocean = False if args.no_ocean_si3 else (
@@ -269,11 +281,6 @@ def main() -> None:
     )
     include_3d_diag = not args.no_3d_diagnostics
     dt_d1_eff = float(args.dt_d1) if args.dt_d1 is not None else D1_DOMAIN_DEFAULT_DT_S[args.d1_domain]
-
-    init_dt_arg = None
-    if args.init_time:
-        raw_t = datetime.datetime.fromisoformat(args.init_time.strip().replace("Z", "+00:00"))
-        init_dt_arg = raw_t.replace(tzinfo=datetime.timezone.utc) if raw_t.tzinfo is None else raw_t.astimezone(datetime.timezone.utc)
 
     if args.mode == "lam_ecmwf_lbc":
         phys_lam = args.physics_every if "--physics-every" in sys.argv else None
