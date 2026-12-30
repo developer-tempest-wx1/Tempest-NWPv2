@@ -29,6 +29,7 @@ import logging
 import math
 from pathlib import Path
 import re
+import shutil
 import time
 import urllib.request
 import zipfile
@@ -43,6 +44,7 @@ import zarr
 from tempest_v2.da.ai_normalizer import (
     AI_PLEV_HPA,
     C_STATIC,
+    C_STATIC_UNIFIED,
     C_STATE,
     ChronologicalSplitSpec,
     PerLevelSINormalizer,
@@ -50,6 +52,7 @@ from tempest_v2.da.ai_normalizer import (
     VAR3D_SLICES,
     build_analysis_domain_spec,
     build_chronological_splits,
+    build_static_conditioning,
     resolve_domain_family,
 )
 from tempest_v2.ic_builder import _fill_nan_nearest, _q_from_dewpoint_pa, build_domain_static_fields
@@ -59,6 +62,9 @@ from tempest_v2.projection import DomainSpec, GRAVITY_M_S2, R_D, get_domain_spec
 logger = logging.getLogger("tempest_v2.da.ai_dataset_builder")
 
 DEFAULT_AI_DATA_ROOT = Path("/home/j_ord/AI/Tempest/ai_da_data")
+DEFAULT_EXTERNAL_DATA_ROOT = Path("/mnt/d/AI/weer-ai/Tempest/ai_da_data")
+DEFAULT_TMP_BUILD_ROOT = Path("/home/j_ord/AI/Tempest/.tmp_ai_build")
+ARCO_025_URL = "gs://gcp-public-data-arco-era5/ar/full_37-1h-0p25deg-chunk-1.zarr-v3"
 WB2_64X32_URL = "gs://weatherbench2/datasets/era5/1959-2023_01_10-6h-64x32_equiangular_conservative.zarr"
 WB2_240X121_URL = "gs://weatherbench2/datasets/era5/1959-2023_01_10-6h-240x121_equiangular_with_poles_conservative.zarr"
 WB2_025_URL = "gs://weatherbench2/datasets/era5/1959-2023_01_10-wb13-6h-1440x721.zarr"
@@ -229,7 +235,7 @@ def _std_cds_coords(ds: xr.Dataset) -> xr.Dataset:
         for idx_e in range(1, ds.sizes["expver"]):
             merged = merged.combine_first(ds.isel(expver=idx_e, drop=True))
         ds = merged
-    for extra_c in ("number", "expver"):
+    for extra_c in ("number", "expver", "step", "surface"):
         if extra_c in ds.coords and extra_c not in ds.dims:
             ds = ds.drop_vars(extra_c)
     return ds
@@ -271,9 +277,24 @@ def download_cds_era5_halfyear(
     if grid is not None:
         req["grid"] = grid
 
-    client = cdsapi.Client(quiet=True, retry_max=5, sleep_max=30)
-    client.retrieve(dataset, req, str(tmp_path))
-    tmp_path.replace(out_path)
+    client = cdsapi.Client(quiet=True, retry_max=6, sleep_max=25)
+    for q_try in range(1, 9):
+        t_dl0 = time.perf_counter()
+        logger.info("[CDS] Requesting %s (%04d months=%s, attempt %d)...", out_path.name, year, months, q_try)
+        try:
+            client.retrieve(dataset, req, str(tmp_path))
+            tmp_path.replace(out_path)
+            logger.info("[CDS] Downloaded %s (%.1fs, %.1f MB)", out_path.name, time.perf_counter() - t_dl0, out_path.stat().st_size / 1e6)
+            return out_path
+        except Exception as exc:
+            msg_l = str(exc).lower()
+            is_queue_limit = any(k in msg_l for k in ("maximum number queued", "too many requests", "429", "concurrent"))
+            if is_queue_limit and q_try < 8:
+                wait_s = min(180, 45 * q_try)
+                logger.warning("[CDS] Queue limit hit for %s (%s); waiting %ds sequentially...", out_path.name, months, wait_s)
+                time.sleep(wait_s)
+                continue
+            raise
     return out_path
 
 
@@ -346,10 +367,55 @@ def download_cds_era5_adaptive(
 
 
 def _build_static_conditioning(spec: DomainSpec, hs_m: np.ndarray, lsm: np.ndarray) -> np.ndarray:
-    hs_norm = np.asarray(hs_m, dtype=np.float32) / 2000.0
-    lsm_f = np.clip(np.asarray(lsm, dtype=np.float32), 0.0, 1.0)
-    lat_r = np.radians(np.asarray(spec.lat2d, dtype=np.float32))
-    return np.stack([hs_norm, lsm_f, np.sin(lat_r), np.cos(lat_r)], axis=0).astype(np.float32)
+    return build_static_conditioning(spec, hs_m, lsm, unified=True)
+
+
+def _compute_adaptive_split_bounds(
+    epochs_s: np.ndarray,
+    train_end_utc: Optional[str],
+    val_end_utc: Optional[str],
+) -> Tuple[Optional[str], Optional[str]]:
+    """Choose strict chronological split dates matching multi-year span up to Dec 2026."""
+    if train_end_utc is not None and val_end_utc is not None:
+        return train_end_utc, val_end_utc
+    t_min = int(epochs_s.min())
+    t_max = int(epochs_s.max())
+    yr_max = datetime.datetime.fromtimestamp(t_max, tz=datetime.timezone.utc).year
+    yr_min = datetime.datetime.fromtimestamp(t_min, tz=datetime.timezone.utc).year
+    if yr_max >= 2025 and (t_max - t_min) >= 1095 * 86_400:
+        # Train through 2023-12-31, 14d buffer, Val 2024-01-15..2025-01-15 (4 seasons), 14d buffer, Test 2025-01-30..latest
+        return "2023-12-31T18:00:00Z", "2025-01-15T18:00:00Z"
+    if yr_max >= 2024 and (t_max - t_min) >= 900 * 86_400:
+        return "2022-12-31T18:00:00Z", "2024-01-15T18:00:00Z"
+    if yr_min <= 2020 and yr_max >= 2023:
+        return "2020-12-31T18:00:00Z", "2022-01-15T18:00:00Z"
+    return None, None
+
+
+def _fit_normalizer_streaming(
+    domain_family: str,
+    spec: DomainSpec,
+    states: np.ndarray,
+    epochs_s: np.ndarray,
+    train_idx: np.ndarray,
+    train_end_epoch: int,
+    lsm: np.ndarray,
+    *,
+    max_fit_samples: int = 8_000,
+) -> PerLevelSINormalizer:
+    """Fit PerLevelSINormalizer strictly on Train split with bounded RAM via stride subsampling on very long spans."""
+    cos_w = np.maximum(np.cos(np.radians(spec.lat2d)), 0.01) if spec.is_spherical else np.ones_like(spec.lat2d)
+    step = max(1, len(train_idx) // max(1, int(max_fit_samples)))
+    sub_idx = train_idx[::step]
+    norm = PerLevelSINormalizer(domain_family=domain_family)
+    norm.fit(
+        np.asarray(states[sub_idx], dtype=np.float32),
+        epochs_s[sub_idx],
+        allowed_max_train_ts=train_end_epoch,
+        spatial_weights=cos_w,
+        lsm=lsm,
+    )
+    return norm
 
 
 def _write_compiled_zarr_and_wx1(
@@ -358,7 +424,7 @@ def _write_compiled_zarr_and_wx1(
     spec: DomainSpec,
     epochs_s: np.ndarray,
     states: np.ndarray,
-    static_4: np.ndarray,
+    static_arr: np.ndarray,
     hs_m: np.ndarray,
     lsm: np.ndarray,
     *,
@@ -368,41 +434,39 @@ def _write_compiled_zarr_and_wx1(
 ) -> Dict[str, Any]:
     """Write compiled Zarr store, leak-free split JSON, Train-only normalizer JSON, and WX-1 sample."""
     compiled_dir.mkdir(parents=True, exist_ok=True)
-    order = np.argsort(epochs_s)
+    order = np.argsort(epochs_s, kind="stable")
     epochs_s = epochs_s[order].astype(np.int64)
-    states = states[order].astype(np.float32)
-    # Deduplicate identical timestamps if half-year boundaries overlap
+    if not np.array_equal(order, np.arange(len(order))):
+        states = states[order]
     uniq_mask = np.concatenate([[True], np.diff(epochs_s) > 0])
-    epochs_s = epochs_s[uniq_mask]
-    states = states[uniq_mask]
+    if not uniq_mask.all():
+        epochs_s = epochs_s[uniq_mask]
+        states = states[uniq_mask]
 
+    tr_u, va_u = _compute_adaptive_split_bounds(epochs_s, train_end_utc, val_end_utc)
     split = build_chronological_splits(
         epochs_s,
         min_buffer_days=14,
         min_val_days=365,
-        train_end_utc=train_end_utc,
-        val_end_utc=val_end_utc,
+        train_end_utc=tr_u,
+        val_end_utc=va_u,
     )
 
-    cos_w = np.maximum(np.cos(np.radians(spec.lat2d)), 0.01) if spec.is_spherical else np.ones_like(spec.lat2d)
-    norm = PerLevelSINormalizer(domain_family=domain_family)
-    norm.fit(
-        states[split.train_idx],
-        epochs_s[split.train_idx],
-        allowed_max_train_ts=split.train_end_epoch,
-        spatial_weights=cos_w,
-        lsm=lsm,
+    norm = _fit_normalizer_streaming(
+        domain_family, spec, states, epochs_s, split.train_idx, split.train_end_epoch, lsm
     )
 
     zarr_path = compiled_dir / f"{domain_family}.zarr"
     grp = zarr.open_group(str(zarr_path), mode="w")
     t_len, c_len, ny, nx = states.shape
-    chunk_t = min(32, max(1, t_len))
+    # Small time chunks (4 steps) keep random single-episode Zarr reads fast without .mmap duplication
+    chunk_t = min(4, max(1, t_len))
     z_st = grp.create_array("state", shape=(t_len, c_len, ny, nx), chunks=(chunk_t, c_len, ny, nx), dtype="float32")
-    for t0 in range(0, t_len, 256):
-        z_st[t0 : t0 + 256] = states[t0 : t0 + 256]
+    for t0 in range(0, t_len, 128):
+        z_st[t0 : t0 + 128] = np.asarray(states[t0 : t0 + 128], dtype=np.float32)
     grp.create_array("epoch_s", shape=(t_len,), chunks=(t_len,), dtype="int64")[:] = epochs_s
-    grp.create_array("static", shape=(C_STATIC, ny, nx), chunks=(C_STATIC, ny, nx), dtype="float32")[:] = static_4
+    c_stat = int(static_arr.shape[0])
+    grp.create_array("static", shape=(c_stat, ny, nx), chunks=(c_stat, ny, nx), dtype="float32")[:] = static_arr.astype(np.float32)
     grp.create_array("lat2d", shape=(ny, nx), chunks=(ny, nx), dtype="float32")[:] = spec.lat2d.astype(np.float32)
     grp.create_array("lon2d", shape=(ny, nx), chunks=(ny, nx), dtype="float32")[:] = spec.lon2d.astype(np.float32)
     grp.create_array("hs_m", shape=(ny, nx), chunks=(ny, nx), dtype="float32")[:] = hs_m.astype(np.float32)
@@ -481,9 +545,13 @@ def _write_compiled_zarr_and_wx1(
 def _fetch_wb2_240_surface_year(
     yr: int,
     raw_dir: Path,
+    *,
+    lat_bounds: Tuple[float, float] = (32.0, 68.0),
+    lon_bounds: Tuple[float, float] = (-20.0, 36.0),
+    prefix: str = "wb2_240_sfc_eu_wide",
 ) -> Path:
-    """Download one year of 6-hourly 1.5deg WB2 ERA5 surface fields over Europe (`45..60N, -12..18E`) to `.npz`."""
-    out_p = raw_dir / f"wb2_240_sfc_eu_{yr}.npz"
+    """Download one year of 6-hourly 1.5deg WB2 ERA5 surface fields over Europe (`32..68N, -20..36E`) to `.npz`."""
+    out_p = raw_dir / f"{prefix}_{yr}.npz"
     if out_p.is_file() and out_p.stat().st_size > 50_000:
         return out_p
 
@@ -500,8 +568,8 @@ def _fetch_wb2_240_surface_year(
             lons = np.asarray(ds["longitude"].values, dtype=np.float64)
             lons_180 = np.where(lons >= 180.0, lons - 360.0, lons)
 
-            lat_mask = (lats >= 45.0) & (lats <= 60.0)
-            lon_mask = (lons_180 >= -12.0) & (lons_180 <= 18.0)
+            lat_mask = (lats >= lat_bounds[0]) & (lats <= lat_bounds[1])
+            lon_mask = (lons_180 >= lon_bounds[0]) & (lons_180 <= lon_bounds[1])
             lat_idx = np.where(lat_mask)[0]
             lat_idx = lat_idx[np.argsort(lats[lat_idx])]
             lon_idx = np.where(lon_mask)[0]
@@ -544,29 +612,530 @@ def _fetch_wb2_240_surface_year(
             return out_p
         except Exception as exc:
             last_exc = exc
-            logger.warning("[lam_bnl_ns_de_2p5km] WB2 240x121 year %d attempt %d failed: %s", yr, attempt, exc)
+            logger.warning("[%s] WB2 240x121 year %d attempt %d failed: %s", prefix, yr, attempt, exc)
             if attempt < 3:
                 time.sleep(5 * attempt)
     raise RuntimeError(f"Failed downloading WB2 240x121 surface year {yr}: {last_exc}")
 
 
-def build_era5_lam_dataset(
+def _merge_cds_parts(dss: List[xr.Dataset]) -> xr.Dataset:
+    """Merge multi-chunk and multi-stream (instant + accum) CDS datasets safely."""
+    by_vars: Dict[Tuple[str, ...], List[xr.Dataset]] = {}
+    for d in dss:
+        sig = tuple(sorted(str(k) for k in d.data_vars))
+        by_vars.setdefault(sig, []).append(d)
+    merged_groups: List[xr.Dataset] = []
+    for grp in by_vars.values():
+        g = xr.combine_by_coords(grp, combine_attrs="override") if len(grp) > 1 else grp[0]
+        merged_groups.append(g)
+    if len(merged_groups) == 1:
+        return merged_groups[0]
+    return xr.merge(merged_groups, compat="override", join="outer", combine_attrs="override")
+
+
+def _cds_months_for_year(yr: int) -> List[str]:
+    now_u = datetime.datetime.now(datetime.timezone.utc)
+    max_m = 12 if yr < now_u.year else now_u.month
+    return [f"{m:02d}" for m in range(1, max_m + 1)]
+
+
+def _fetch_cds_global_year_npz(
+    yr: int,
+    raw_global_dir: Path,
+    raw_lam_dir: Optional[Path] = None,
+    *,
+    plevs_hpa: Sequence[float] = AI_PLEV_HPA,
+) -> Optional[Path]:
+    """Fetch 1 year (2023..2026) of global 5.625deg PL + 1.5deg SFC from CDS, caching both global & EU `.npz`."""
+    out_p = raw_global_dir / f"cds_glob_64x32_{yr}.npz"
+    out_eu = (raw_lam_dir / f"cds_eu_wide_sfc_{yr}.npz") if raw_lam_dir is not None else None
+    now_u = datetime.datetime.now(datetime.timezone.utc)
+    if out_p.is_file() and out_p.stat().st_size > 100_000 and (out_eu is None or (out_eu.is_file() and out_eu.stat().st_size > 20_000)):
+        if yr < now_u.year or (time.time() - out_p.stat().st_mtime) < 86_400.0:
+            return out_p
+
+    raw_global_dir.mkdir(parents=True, exist_ok=True)
+    if raw_lam_dir is not None:
+        raw_lam_dir.mkdir(parents=True, exist_ok=True)
+
+    # Verified within CDS item limits: 4 core PL vars x 10 levels x 1 month (4,960 fields < limit)
+    pl_vars = [
+        "temperature",
+        "u_component_of_wind",
+        "v_component_of_wind",
+        "specific_humidity",
+    ]
+    sfc_vars = [
+        "surface_pressure",
+        "2m_temperature",
+        "2m_dewpoint_temperature",
+        "10m_u_component_of_wind",
+        "10m_v_component_of_wind",
+        "sea_surface_temperature",
+        "skin_temperature",
+        "total_cloud_cover",
+        "total_precipitation",
+    ]
+    plev_strs = [str(int(round(p))) for p in plevs_hpa]
+    spec_g = build_analysis_domain_spec("d1_global", nz=65)
+
+    all_months = _cds_months_for_year(yr)
+    pl_blocks = [[m] for m in all_months]
+    # Single-level 3-month blocks, isolating current month (e.g. 2026-12) so partial ERA5T doesn't block earlier months
+    sfc_months_main = all_months[:-1] if yr == now_u.year and len(all_months) > 1 else all_months
+    sfc_blocks = [sfc_months_main[i : i + 3] for i in range(0, len(sfc_months_main), 3)]
+    if yr == now_u.year and len(all_months) > 1:
+        sfc_blocks.append([all_months[-1]])
+
+    jobs: List[Tuple[str, List[str]]] = [("pl", m) for m in pl_blocks] + [("sfc", m) for m in sfc_blocks]
+
+    def _run_job(item: Tuple[str, List[str]]) -> Tuple[str, List[Path]]:
+        kind, mos = item
+        try:
+            if kind == "pl":
+                ps = download_cds_era5_adaptive(
+                    "reanalysis-era5-pressure-levels",
+                    pl_vars,
+                    yr,
+                    mos,
+                    raw_global_dir / "era5_glob_pl4",
+                    pressure_levels=plev_strs,
+                    grid=[5.625, 5.625],
+                )
+            else:
+                ps = download_cds_era5_adaptive(
+                    "reanalysis-era5-single-levels",
+                    sfc_vars,
+                    yr,
+                    mos,
+                    raw_global_dir / "era5_glob_sfc_1p5",
+                    grid=[1.5, 1.5],
+                )
+            return kind, ps
+        except Exception as exc:
+            logger.warning("[CDS/%s] %04d %s skipped: %s", kind, yr, mos, exc)
+            return kind, []
+
+    pl_paths: List[Path] = []
+    sfc_paths: List[Path] = []
+    # Strictly sequential per CDS API terms ("Maximum number queued requests for this dataset")
+    for kind, mos in jobs:
+        k_res, ps = _run_job((kind, mos))
+        if k_res == "pl":
+            pl_paths.extend(ps)
+        else:
+            sfc_paths.extend(ps)
+
+    pl_dss = [_std_cds_coords(d) for p in pl_paths if p.is_file() for d in _open_cds_netcdf_or_zip(p)]
+    sfc_dss = [_std_cds_coords(d) for p in sfc_paths if p.is_file() for d in _open_cds_netcdf_or_zip(p)]
+    if not pl_dss or not sfc_dss:
+        return None
+
+    ds_pl = _merge_cds_parts(pl_dss).sel(level=list(plevs_hpa), method="nearest")
+    ds_sfc = _merge_cds_parts(sfc_dss)
+    common_t = np.sort(np.intersect1d(ds_pl["time"].values, ds_sfc["time"].values))
+    if len(common_t) == 0:
+        return None
+    ds_pl = ds_pl.sel(time=common_t)
+    ds_sfc = ds_sfc.sel(time=common_t)
+
+    pl_stencil = _precompute_bilinear_stencil(
+        ds_pl["latitude"].values,
+        ds_pl["longitude"].values,
+        spec_g.lat2d,
+        spec_g.lon2d,
+        periodic_lon=True,
+    )
+    sfc_stencil = _precompute_bilinear_stencil(
+        ds_sfc["latitude"].values,
+        ds_sfc["longitude"].values,
+        spec_g.lat2d,
+        spec_g.lon2d,
+        periodic_lon=True,
+    )
+    ep = np.asarray(common_t, dtype="datetime64[s]").astype(np.int64)
+    t3 = _apply_stencil(np.asarray(ds_pl["t"].values, dtype=np.float32), pl_stencil)
+    q3 = np.maximum(_apply_stencil(np.asarray(ds_pl["q"].values, dtype=np.float32), pl_stencil), 1e-8)
+
+    tcc_g = _apply_stencil(np.asarray(ds_sfc["tcc"].values, dtype=np.float32), sfc_stencil) if "tcc" in ds_sfc else None
+    tp6_g = (_apply_stencil(np.asarray(ds_sfc["tp"].values, dtype=np.float32), sfc_stencil) * np.float32(6.0)) if "tp" in ds_sfc else None
+    qc_p, qr_p = _estimate_qc_qr_proxy(t3, q3, tcc_g, tp6_g)
+
+    sst_raw = np.asarray(ds_sfc["sst"].values, dtype=np.float32)
+    skt_raw = np.asarray(ds_sfc["skt"].values, dtype=np.float32)
+    sst_fill = np.where(np.isfinite(sst_raw), sst_raw, skt_raw)
+
+    tmp_p = out_p.with_suffix(".part.npz")
+    np.savez_compressed(
+        tmp_p,
+        epoch_s=ep,
+        lat=spec_g.y_m.astype(np.float64),
+        lon=spec_g.x_m.astype(np.float64),
+        t=t3,
+        u=_apply_stencil(np.asarray(ds_pl["u"].values, dtype=np.float32), pl_stencil),
+        v=_apply_stencil(np.asarray(ds_pl["v"].values, dtype=np.float32), pl_stencil),
+        q=q3,
+        qc=qc_p,
+        qr=qr_p,
+        sp=_apply_stencil(np.asarray(ds_sfc["sp"].values, dtype=np.float32), sfc_stencil),
+        t2m=_apply_stencil(np.asarray(ds_sfc["t2m"].values, dtype=np.float32), sfc_stencil),
+        d2m=_apply_stencil(np.asarray(ds_sfc["d2m"].values, dtype=np.float32), sfc_stencil),
+        u10=_apply_stencil(np.asarray(ds_sfc["u10"].values, dtype=np.float32), sfc_stencil),
+        v10=_apply_stencil(np.asarray(ds_sfc["v10"].values, dtype=np.float32), sfc_stencil),
+        sst=np.clip(_apply_stencil(sst_fill, sfc_stencil), 271.15, 310.0),
+    )
+    tmp_p.replace(out_p)
+    logger.info("[CDS/global] Saved %s (%d steps: %s..%s)", out_p.name, len(ep), epoch_to_iso_short(ep[0]), epoch_to_iso_short(ep[-1]))
+
+    # Also slice & save 1.5deg wide European surface file from the exact same CDS download
+    if out_eu is not None:
+        lats = np.asarray(ds_sfc["latitude"].values, dtype=np.float64)
+        lons = np.asarray(ds_sfc["longitude"].values, dtype=np.float64)
+        lons_180 = np.where(lons >= 180.0, lons - 360.0, lons)
+        lat_idx = np.where((lats >= 32.0) & (lats <= 68.0))[0]
+        lat_idx = lat_idx[np.argsort(lats[lat_idx])]
+        lon_idx = np.where((lons_180 >= -20.0) & (lons_180 <= 36.0))[0]
+        lon_idx = lon_idx[np.argsort(lons_180[lon_idx])]
+        eu_sub = ds_sfc.isel(latitude=lat_idx, longitude=lon_idx)
+
+        def _tre(name: str) -> np.ndarray:
+            return np.asarray(eu_sub[name].transpose("time", "latitude", "longitude").values, dtype=np.float32)
+
+        sst_eu = _tre("sst")
+        skt_eu = _tre("skt")
+        tmp_eu = out_eu.with_suffix(".part.npz")
+        np.savez_compressed(
+            tmp_eu,
+            epoch_s=ep,
+            lat=lats[lat_idx],
+            lon=lons_180[lon_idx],
+            sp=_tre("sp"),
+            t2m=_tre("t2m"),
+            d2m=_tre("d2m"),
+            u10=_tre("u10"),
+            v10=_tre("v10"),
+            sst=np.clip(np.where(np.isfinite(sst_eu), sst_eu, skt_eu), 271.15, 310.0),
+        )
+        tmp_eu.replace(out_eu)
+        logger.info("[CDS/eu_sfc] Saved %s (%d steps) from shared CDS 1.5deg SFC", out_eu.name, len(ep))
+
+    return out_p
+
+
+def _fetch_cds_eu_sfc_year_npz(
+    yr: int,
+    raw_lam_dir: Path,
+) -> Optional[Path]:
+    """Return cached or fetch 1.5deg European surface ERA5 from CDS (`32..68N, -20..36E`)."""
+    out_p = raw_lam_dir / f"cds_eu_wide_sfc_{yr}.npz"
+    now_u = datetime.datetime.now(datetime.timezone.utc)
+    if out_p.is_file() and out_p.stat().st_size > 20_000:
+        if yr < now_u.year or (time.time() - out_p.stat().st_mtime) < 86_400.0:
+            return out_p
+
+    raw_lam_dir.mkdir(parents=True, exist_ok=True)
+    sfc_vars = [
+        "surface_pressure",
+        "2m_temperature",
+        "2m_dewpoint_temperature",
+        "10m_u_component_of_wind",
+        "10m_v_component_of_wind",
+        "sea_surface_temperature",
+        "skin_temperature",
+    ]
+    all_m = _cds_months_for_year(yr)
+    sfc_main = all_m[:-1] if yr == now_u.year and len(all_m) > 1 else all_m
+    blocks = [sfc_main[i : i + 6] for i in range(0, len(sfc_main), 6)]
+    if yr == now_u.year and len(all_m) > 1:
+        blocks.append([all_m[-1]])
+
+    sfc_paths: List[Path] = []
+    for mos in blocks:
+        try:
+            sfc_paths.extend(
+                download_cds_era5_adaptive(
+                    "reanalysis-era5-single-levels",
+                    sfc_vars,
+                    yr,
+                    mos,
+                    raw_lam_dir / "era5_eu_wide_sfc",
+                    area=[68.0, -20.0, 32.0, 36.0],
+                    grid=[1.5, 1.5],
+                )
+            )
+        except Exception as exc:
+            logger.warning("[CDS/eu_sfc] SFC %04d %s skipped: %s", yr, mos, exc)
+
+    sfc_dss = [_std_cds_coords(d) for p in sfc_paths if p.is_file() for d in _open_cds_netcdf_or_zip(p)]
+    if not sfc_dss:
+        return None
+    ds_sfc = _merge_cds_parts(sfc_dss)
+    ep = np.asarray(ds_sfc["time"].values, dtype="datetime64[s]").astype(np.int64)
+    lats = np.asarray(ds_sfc["latitude"].values, dtype=np.float64)
+    lons = np.asarray(ds_sfc["longitude"].values, dtype=np.float64)
+    lons_180 = np.where(lons >= 180.0, lons - 360.0, lons)
+
+    def _tr(name: str) -> np.ndarray:
+        return np.asarray(ds_sfc[name].transpose("time", "latitude", "longitude").values, dtype=np.float32)
+
+    sst_raw = _tr("sst")
+    skt_raw = _tr("skt")
+    sst_fill = np.where(np.isfinite(sst_raw), sst_raw, skt_raw)
+    tmp_p = out_p.with_suffix(".part.npz")
+    np.savez_compressed(
+        tmp_p,
+        epoch_s=ep,
+        lat=lats,
+        lon=lons_180,
+        sp=_tr("sp"),
+        t2m=_tr("t2m"),
+        d2m=_tr("d2m"),
+        u10=_tr("u10"),
+        v10=_tr("v10"),
+        sst=np.clip(sst_fill, 271.15, 310.0),
+    )
+    tmp_p.replace(out_p)
+    logger.info("[CDS/eu_sfc] Saved %s (%d steps)", out_p.name, len(ep))
+    return out_p
+
+
+def _fetch_arco_recent_tail_npz(
+    after_epoch_s: int,
+    raw_global_dir: Path,
+    raw_lam_dir: Path,
+    *,
+    plevs_hpa: Sequence[float] = AI_PLEV_HPA,
+) -> Tuple[Optional[Path], Optional[Path]]:
+    """Fetch any remaining recent 6-hourly ERA5T steps up to `valid_time_stop_era5t` (Dec 2026) from ARCO 0.25deg."""
+    out_g = raw_global_dir / "arco_glob_tail.npz"
+    out_e = raw_lam_dir / "arco_eu_wide_sfc_tail.npz"
+    if out_g.is_file() and out_e.is_file() and (time.time() - out_g.stat().st_mtime) < 43_200.0:
+        return out_g, out_e
+
+    try:
+        ds = xr.open_zarr(ARCO_025_URL, chunks=None, storage_options={"token": "anon"})
+        stop_str = str(ds.attrs.get("valid_time_stop_era5t") or ds.attrs.get("valid_time_stop") or "")
+        if not stop_str:
+            return None, None
+        stop_dt = datetime.datetime.fromisoformat(stop_str[:10]).replace(hour=18, tzinfo=datetime.timezone.utc)
+        stop_ep = int(stop_dt.timestamp())
+        if stop_ep <= after_epoch_s + 21_600:
+            return (out_g if out_g.is_file() else None), (out_e if out_e.is_file() else None)
+
+        # Fetch missing 6-hourly steps (typically last 3..10 days, ~12..40 steps)
+        step_eps = list(range(after_epoch_s + 21_600, stop_ep + 1, 21_600))
+        if len(step_eps) > 64:
+            step_eps = step_eps[-64:]
+
+        spec_g = build_analysis_domain_spec("d1_global", nz=65)
+        all_lvls = np.asarray(ds["level"].values, dtype=np.float64)
+        lvl_idx = np.array([int(np.argmin(np.abs(all_lvls - float(p)))) for p in plevs_hpa], dtype=np.int64)
+        lats = np.asarray(ds["latitude"].values, dtype=np.float64)
+        lons = np.asarray(ds["longitude"].values, dtype=np.float64)
+        lons_180 = np.where(lons >= 180.0, lons - 360.0, lons)
+
+        # Subsample global every 6deg (~60x30) index-wise for fast stencil to 64x32
+        lat_sub_g = np.where(np.arange(len(lats)) % 16 == 0)[0]
+        lon_sub_g = np.where(np.arange(len(lons)) % 22 == 0)[0]
+        sten_g = _precompute_bilinear_stencil(
+            lats[lat_sub_g], lons[lon_sub_g], spec_g.lat2d, spec_g.lon2d, periodic_lon=True
+        )
+        eu_lat_idx = np.where((lats >= 32.0) & (lats <= 68.0) & (np.arange(len(lats)) % 6 == 0))[0]
+        eu_lon_idx = np.where((lons_180 >= -20.0) & (lons_180 <= 36.0) & (np.arange(len(lons)) % 6 == 0))[0]
+        eu_lat_idx = eu_lat_idx[np.argsort(lats[eu_lat_idx])]
+        eu_lon_idx = eu_lon_idx[np.argsort(lons_180[eu_lon_idx])]
+
+        g_rows: List[Dict[str, np.ndarray]] = []
+        e_rows: List[Dict[str, np.ndarray]] = []
+        valid_ep: List[int] = []
+
+        for ep in step_eps:
+            t_iso = datetime.datetime.fromtimestamp(ep, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+            try:
+                sub3 = ds[["temperature", "u_component_of_wind", "v_component_of_wind", "specific_humidity"]].sel(time=t_iso).isel(level=lvl_idx).load()
+                sub2 = ds[["surface_pressure", "2m_temperature", "2m_dewpoint_temperature", "10m_u_component_of_wind", "10m_v_component_of_wind", "sea_surface_temperature", "total_cloud_cover", "total_precipitation"]].sel(time=t_iso).load()
+            except Exception as exc:
+                logger.warning("[ARCO-tail] Step %s skipped: %s", t_iso, exc)
+                continue
+
+            if not np.isfinite(float(sub2["2m_temperature"].isel(latitude=100, longitude=100).values)):
+                continue
+
+            def _sg3(vname: str) -> np.ndarray:
+                a = np.asarray(sub3[vname].transpose("level", "latitude", "longitude").values, dtype=np.float32)
+                return _apply_stencil(a[:, lat_sub_g, :][:, :, lon_sub_g], sten_g)
+
+            def _sg2(vname: str) -> np.ndarray:
+                a = np.asarray(sub2[vname].transpose("latitude", "longitude").values, dtype=np.float32)
+                return _apply_stencil(a[np.ix_(lat_sub_g, lon_sub_g)], sten_g)
+
+            t3 = _sg3("temperature")
+            q3 = np.maximum(_sg3("specific_humidity"), 1e-8)
+            qc3, qr3 = _estimate_qc_qr_proxy(t3[None], q3[None], _sg2("total_cloud_cover")[None], (_sg2("total_precipitation") * 6.0)[None])
+            sst_g = _sg2("sea_surface_temperature")
+            t2_g = _sg2("2m_temperature")
+            sst_g = np.clip(np.where(np.isfinite(sst_g), sst_g, t2_g), 271.15, 310.0)
+
+            valid_ep.append(ep)
+            g_rows.append({
+                "t": t3, "u": _sg3("u_component_of_wind"), "v": _sg3("v_component_of_wind"), "q": q3,
+                "qc": qc3[0], "qr": qr3[0], "sp": _sg2("surface_pressure"), "t2m": t2_g,
+                "d2m": _sg2("2m_dewpoint_temperature"), "u10": _sg2("10m_u_component_of_wind"),
+                "v10": _sg2("10m_v_component_of_wind"), "sst": sst_g,
+            })
+
+            def _se2(vname: str) -> np.ndarray:
+                a = np.asarray(sub2[vname].transpose("latitude", "longitude").values, dtype=np.float32)
+                return a[np.ix_(eu_lat_idx, eu_lon_idx)]
+
+            t2_e = _se2("2m_temperature")
+            sst_e = _se2("sea_surface_temperature")
+            e_rows.append({
+                "sp": _se2("surface_pressure"), "t2m": t2_e, "d2m": _se2("2m_dewpoint_temperature"),
+                "u10": _se2("10m_u_component_of_wind"), "v10": _se2("10m_v_component_of_wind"),
+                "sst": np.clip(np.where(np.isfinite(sst_e), sst_e, t2_e), 271.15, 310.0),
+            })
+
+        if not valid_ep:
+            return None, None
+        ep_arr = np.array(valid_ep, dtype=np.int64)
+        np.savez_compressed(
+            out_g, epoch_s=ep_arr, lat=spec_g.y_m.astype(np.float64), lon=spec_g.x_m.astype(np.float64),
+            **{k: np.stack([r[k] for r in g_rows], axis=0) for k in g_rows[0]},
+        )
+        np.savez_compressed(
+            out_e, epoch_s=ep_arr, lat=lats[eu_lat_idx], lon=lons_180[eu_lon_idx],
+            **{k: np.stack([r[k] for r in e_rows], axis=0) for k in e_rows[0]},
+        )
+        logger.info("[ARCO-tail] Saved %d recent steps through %s", len(ep_arr), epoch_to_iso_short(ep_arr[-1]))
+        return out_g, out_e
+    except Exception as exc:
+        logger.warning("[ARCO-tail] Skipped recent tail fetch: %s", exc)
+        return None, None
+
+
+def epoch_to_iso_short(ep: int) -> str:
+    return datetime.datetime.fromtimestamp(int(ep), tz=datetime.timezone.utc).strftime("%Y-%m-%dT%HZ")
+
+
+def _assemble_global_npz_chunk(
+    npz_path: Path,
+    spec_g: DomainSpec,
+) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
+    """Decode one `wb2_64x32_*.npz`, `cds_glob_64x32_*.npz`, or `arco_glob_tail.npz` into `(epochs, states, hs_g, lsm_g)`."""
+    with np.load(npz_path) as npz:
+        ep = np.asarray(npz["epoch_s"], dtype=np.int64)
+        nt = len(ep)
+        hs_g = None
+        lsm_g = None
+        if "z_sfc" in npz.files and "lsm" in npz.files:
+            z_s = np.asarray(npz["z_sfc"], dtype=np.float32)
+            if z_s.ndim == 3:
+                z_s = z_s[0]
+            hs_g = np.maximum(z_s / np.float32(GRAVITY_M_S2), 0.0).astype(np.float32)
+            lsm_raw = np.asarray(npz["lsm"], dtype=np.float32)
+            if lsm_raw.ndim == 3:
+                lsm_raw = lsm_raw[0]
+            lsm_g = np.clip(lsm_raw, 0.0, 1.0).astype(np.float32)
+
+        st_arr = np.zeros((nt, C_STATE, spec_g.ny, spec_g.nx), dtype=np.float32)
+        t3 = np.asarray(npz["t"], dtype=np.float32)
+        q3 = np.maximum(np.asarray(npz["q"], dtype=np.float32), 1e-8)
+        st_arr[:, VAR3D_SLICES["T"]] = t3
+        st_arr[:, VAR3D_SLICES["u"]] = np.asarray(npz["u"], dtype=np.float32)
+        st_arr[:, VAR3D_SLICES["v"]] = np.asarray(npz["v"], dtype=np.float32)
+        st_arr[:, VAR3D_SLICES["qv"]] = q3
+        if "qc" in npz.files and "qr" in npz.files:
+            st_arr[:, VAR3D_SLICES["qc"]] = np.clip(np.asarray(npz["qc"], dtype=np.float32), 0.0, 0.015)
+            st_arr[:, VAR3D_SLICES["qr"]] = np.clip(np.asarray(npz["qr"], dtype=np.float32), 0.0, 0.015)
+        else:
+            qc_p, qr_p = _estimate_qc_qr_proxy(t3, q3, npz["tcc"], npz["tp6"])
+            st_arr[:, VAR3D_SLICES["qc"]] = qc_p
+            st_arr[:, VAR3D_SLICES["qr"]] = qr_p
+
+        sp = np.asarray(npz["sp"], dtype=np.float32)
+        t2m = np.asarray(npz["t2m"], dtype=np.float32)
+        d2m = np.asarray(npz["d2m"], dtype=np.float32)
+        sst = np.asarray(npz["sst"], dtype=np.float32)
+        sst = np.where(np.isfinite(sst), sst, np.clip(t2m, 271.15, 310.0))
+        st_arr[:, VAR2D_IDX["ps"]] = sp
+        st_arr[:, VAR2D_IDX["t2m"]] = t2m
+        st_arr[:, VAR2D_IDX["q2m"]] = _q_from_dewpoint_pa(d2m, sp, t_k=t2m).astype(np.float32)
+        st_arr[:, VAR2D_IDX["u10"]] = np.asarray(npz["u10"], dtype=np.float32)
+        st_arr[:, VAR2D_IDX["v10"]] = np.asarray(npz["v10"], dtype=np.float32)
+        st_arr[:, VAR2D_IDX["sst"]] = np.clip(sst, 271.15, 310.0)
+        return ep, st_arr, hs_g, lsm_g
+
+
+def _ensure_era5_sources(
+    data_root: Path,
+    *,
+    start_year: int = 2010,
+    end_year: int = 2026,
+) -> Tuple[List[Path], List[Path]]:
+    """Ensure shared WB2 (<=2023) + CDS/ARCO (2023..Dec 2026) global and wide-EU caches exist."""
+    raw_global_dir = data_root / "raw_era5_global"
+    raw_lam_dir = data_root / "raw_era5_lam"
+    raw_global_dir.mkdir(parents=True, exist_ok=True)
+    raw_lam_dir.mkdir(parents=True, exist_ok=True)
+
+    wb2_years = [yr for yr in range(start_year, min(end_year, 2023) + 1)]
+    wb2_glob: Dict[int, Path] = {}
+    wb2_eu: Dict[int, Path] = {}
+
+    if wb2_years:
+        logger.info("[ERA5] Ensuring WB2 64x32 global + 1.5deg Europe caches for %d..%d...", wb2_years[0], wb2_years[-1])
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fg = {pool.submit(_fetch_wb2_global_zarr_year, yr, raw_global_dir): yr for yr in wb2_years}
+            fe = {pool.submit(_fetch_wb2_240_surface_year, yr, raw_lam_dir): yr for yr in wb2_years}
+            for fut in as_completed(list(fg.keys()) + list(fe.keys())):
+                if fut in fg:
+                    yr = fg[fut]
+                    wb2_glob[yr] = fut.result()
+                else:
+                    yr = fe[fut]
+                    wb2_eu[yr] = fut.result()
+
+    glob_files: List[Path] = [wb2_glob[yr] for yr in sorted(wb2_glob)]
+    eu_files: List[Path] = [wb2_eu[yr] for yr in sorted(wb2_eu)]
+
+    cds_years = [yr for yr in range(max(start_year, 2023), min(end_year, 2026) + 1)]
+    max_ep_covered = 0
+    for yr in cds_years:
+        gp = _fetch_cds_global_year_npz(yr, raw_global_dir, raw_lam_dir=raw_lam_dir)
+        ep = _fetch_cds_eu_sfc_year_npz(yr, raw_lam_dir)
+        if gp is not None:
+            glob_files.append(gp)
+            with np.load(gp) as z:
+                max_ep_covered = max(max_ep_covered, int(z["epoch_s"].max()))
+        if ep is not None:
+            eu_files.append(ep)
+
+    if end_year >= 2026 and max_ep_covered > 0:
+        tg, te = _fetch_arco_recent_tail_npz(max_ep_covered, raw_global_dir, raw_lam_dir)
+        if tg is not None:
+            glob_files.append(tg)
+        if te is not None:
+            eu_files.append(te)
+
+    return glob_files, eu_files
+
+
+def _build_projected_era5_dataset(
+    domain_family: str,
     data_root: Path = DEFAULT_AI_DATA_ROOT,
     *,
-    wb2_years: Sequence[int] = tuple(range(2018, 2024)),
+    start_year: int = 2010,
+    end_year: int = 2026,
     force_recompile: bool = False,
-    # Retained for API compatibility with optional callers
-    start_year: Optional[int] = None,
-    end_year: Optional[int] = None,
-    max_cds_workers: int = 1,
 ) -> Dict[str, Any]:
-    """Assemble 5+ year 6-hourly European ERA5 on 64x64 LCC using zero-queue ARCO/WB2 (3D synoptic + 1.5deg terrain-adjusted surface)."""
+    """Assemble multi-year 6-hourly projected regional ERA5 (`lam_bnl_ns_de_2p5km` or `d2_eu_lcc`) on 64x64 LCC."""
     compiled_dir = data_root / "compiled"
-    split_json = compiled_dir / "lam_bnl_ns_de_2p5km_split.json"
-    zarr_p = compiled_dir / "lam_bnl_ns_de_2p5km.zarr"
-    norm_p = compiled_dir / "lam_bnl_ns_de_2p5km_normalizer.json"
+    split_json = compiled_dir / f"{domain_family}_split.json"
+    zarr_p = compiled_dir / f"{domain_family}.zarr"
+    norm_p = compiled_dir / f"{domain_family}_normalizer.json"
     if not force_recompile and zarr_p.exists() and split_json.is_file() and norm_p.is_file():
-        logger.info("[lam_bnl_ns_de_2p5km] Reusing compiled Zarr at %s", zarr_p)
+        logger.info("[%s] Reusing compiled Zarr at %s", domain_family, zarr_p)
         return {
             "zarr_path": str(zarr_p),
             "normalizer_path": str(norm_p),
@@ -574,130 +1143,203 @@ def build_era5_lam_dataset(
             "split": json.loads(split_json.read_text(encoding="utf-8")),
         }
 
-    years_eff = tuple(range(start_year, end_year + 1)) if (start_year is not None and end_year is not None) else tuple(wb2_years)
-    raw_dir = data_root / "raw_era5_lam"
-    raw_global_dir = data_root / "raw_era5_global"
-    raw_dir.mkdir(parents=True, exist_ok=True)
-    raw_global_dir.mkdir(parents=True, exist_ok=True)
-
-    spec_c = build_analysis_domain_spec("lam_bnl_ns_de_2p5km", nz=65)
-    base_spec = get_domain_spec("lam_bnl_ns_de_2p5km", nz=65)
+    glob_files, eu_files = _ensure_era5_sources(data_root, start_year=start_year, end_year=end_year)
+    spec_c = build_analysis_domain_spec(domain_family, nz=65)
+    base_spec = get_domain_spec(domain_family, nz=65)
     hs_fine, ss_fine = build_domain_static_fields(base_spec)
     iy = np.round(np.linspace(0, base_spec.ny - 1, spec_c.ny)).astype(np.int64)
     ix = np.round(np.linspace(0, base_spec.nx - 1, spec_c.nx)).astype(np.int64)
     hs_c = hs_fine[np.ix_(iy, ix)].astype(np.float32)
     lsm_c = ss_fine["lsm"][np.ix_(iy, ix)].astype(np.float32)
-    static_4 = _build_static_conditioning(spec_c, hs_c, lsm_c)
+    static_arr = _build_static_conditioning(spec_c, hs_c, lsm_c)
 
-    # Reuse raw_era5_global/wb2_64x32_{yr}.npz for 3D synoptic fields, download WB2 240x121 European surface fields
-    wb2_3d_files: Dict[int, Path] = {}
-    wb2_sfc_files: Dict[int, Path] = {}
-    logger.info("[lam_bnl_ns_de_2p5km] Fetching ARCO/WB2 240x121 Europe surface + 64x32 3D synoptic for %s...", list(years_eff))
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        f_sfc = {pool.submit(_fetch_wb2_240_surface_year, yr, raw_dir): yr for yr in years_eff}
-        f_3d = {pool.submit(_fetch_wb2_global_zarr_year, yr, raw_global_dir): yr for yr in years_eff}
-        for fut in as_completed(list(f_sfc.keys()) + list(f_3d.keys())):
-            if fut in f_sfc:
-                yr = f_sfc[fut]
-                wb2_sfc_files[yr] = fut.result()
-                logger.info("[lam_bnl_ns_de_2p5km] WB2 240x121 EU surface ready: %d", yr)
-            else:
-                yr = f_3d[fut]
-                wb2_3d_files[yr] = fut.result()
-                logger.info("[lam_bnl_ns_de_2p5km] WB2 64x32 3D synoptic ready: %d", yr)
-
+    # Index all available global & EU surface .npz files by epoch for clean matching
     stencil_3d = None
-    stencil_sfc = None
     hs_era5_c = None
-    epoch_chunks: List[np.ndarray] = []
-    state_chunks: List[np.ndarray] = []
-
-    for yr in sorted(years_eff):
-        with np.load(wb2_3d_files[yr]) as npz3, np.load(wb2_sfc_files[yr]) as npzs:
-            ep3 = np.asarray(npz3["epoch_s"], dtype=np.int64)
-            eps = np.asarray(npzs["epoch_s"], dtype=np.int64)
-            common_ep, idx3, idxs = np.intersect1d(ep3, eps, return_indices=True)
-            if common_ep.size == 0:
-                continue
-            if stencil_3d is None:
-                stencil_3d = _precompute_bilinear_stencil(
-                    npz3["lat"], npz3["lon"], spec_c.lat2d, spec_c.lon2d, periodic_lon=True
-                )
-            if stencil_sfc is None:
-                stencil_sfc = _precompute_bilinear_stencil(
+    # First obtain reference ERA5 surface elevation hs_era5_c from WB2 file containing z_sfc
+    for ep_file in eu_files:
+        with np.load(ep_file) as npzs:
+            if "z_sfc" in npzs.files:
+                st_tmp = _precompute_bilinear_stencil(
                     npzs["lat"], npzs["lon"], spec_c.lat2d, spec_c.lon2d, periodic_lon=False
                 )
                 z_sfc_raw = np.asarray(npzs["z_sfc"], dtype=np.float32)
                 if z_sfc_raw.ndim == 3:
                     z_sfc_raw = z_sfc_raw[0]
-                hs_era5_c = _apply_stencil(np.maximum(z_sfc_raw / np.float32(GRAVITY_M_S2), 0.0), stencil_sfc)
+                hs_era5_c = _apply_stencil(np.maximum(z_sfc_raw / np.float32(GRAVITY_M_S2), 0.0), st_tmp)
+                break
+    if hs_era5_c is None:
+        hs_era5_c = np.zeros_like(hs_c)
 
-            nt = len(common_ep)
-            st_arr = np.zeros((nt, C_STATE, spec_c.ny, spec_c.nx), dtype=np.float32)
-            t3_src = np.asarray(npz3["t"][idx3], dtype=np.float32)
-            q3_src = np.maximum(np.asarray(npz3["q"][idx3], dtype=np.float32), 1e-8)
-            st_arr[:, VAR3D_SLICES["T"]] = _apply_stencil(t3_src, stencil_3d)
-            st_arr[:, VAR3D_SLICES["u"]] = _apply_stencil(np.asarray(npz3["u"][idx3], dtype=np.float32), stencil_3d)
-            st_arr[:, VAR3D_SLICES["v"]] = _apply_stencil(np.asarray(npz3["v"][idx3], dtype=np.float32), stencil_3d)
-            st_arr[:, VAR3D_SLICES["qv"]] = np.maximum(_apply_stencil(q3_src, stencil_3d), 1e-8)
-            qc_3d, qr_3d = _estimate_qc_qr_proxy(
-                st_arr[:, VAR3D_SLICES["T"]],
-                st_arr[:, VAR3D_SLICES["qv"]],
-                _apply_stencil(np.asarray(npz3["tcc"][idx3], dtype=np.float32), stencil_3d),
-                _apply_stencil(np.asarray(npz3["tp6"][idx3], dtype=np.float32), stencil_3d),
+    # Pair global 3D files & EU surface files by overlapping epochs
+    DEFAULT_TMP_BUILD_ROOT.mkdir(parents=True, exist_ok=True)
+    tmp_dir = DEFAULT_TMP_BUILD_ROOT / f"_tmp_{domain_family}"
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    # Load all EU surface epochs -> index lookup so 2023 transition merges cleanly across WB2/CDS/ARCO
+    eu_ep_list: List[np.ndarray] = []
+    eu_data_list: List[Tuple[Path, Any]] = []
+    for ep_file in eu_files:
+        with np.load(ep_file) as npzs:
+            eu_ep_list.append(np.asarray(npzs["epoch_s"], dtype=np.int64))
+            st_sfc = _precompute_bilinear_stencil(
+                npzs["lat"], npzs["lon"], spec_c.lat2d, spec_c.lon2d, periodic_lon=False
             )
-            st_arr[:, VAR3D_SLICES["qc"]] = qc_3d
-            st_arr[:, VAR3D_SLICES["qr"]] = qr_3d
+            eu_data_list.append((ep_file, st_sfc))
 
-            # 1.5deg European surface fields + hydrostatic & lapse-rate adjustment to LAM orography hs_c
-            sp_i = _apply_stencil(np.asarray(npzs["sp"][idxs], dtype=np.float32), stencil_sfc)
-            t2_i = _apply_stencil(np.asarray(npzs["t2m"][idxs], dtype=np.float32), stencil_sfc)
-            d2_i = _apply_stencil(np.asarray(npzs["d2m"][idxs], dtype=np.float32), stencil_sfc)
-            u10_i = _apply_stencil(np.asarray(npzs["u10"][idxs], dtype=np.float32), stencil_sfc)
-            v10_i = _apply_stencil(np.asarray(npzs["v10"][idxs], dtype=np.float32), stencil_sfc)
-            sst_raw = np.asarray(npzs["sst"][idxs], dtype=np.float32)
-            t2_raw = np.asarray(npzs["t2m"][idxs], dtype=np.float32)
-            sst_filled = np.where(np.isfinite(sst_raw), sst_raw, np.clip(t2_raw, 271.15, 310.0))
-            sst_i = np.clip(_apply_stencil(sst_filled, stencil_sfc), 271.15, 310.0)
+    epoch_chunks: List[np.ndarray] = []
+    chunk_files: List[Path] = []
+    seen_epochs: set[int] = set()
 
-            dz = (hs_c - hs_era5_c)[None, :, :]
-            t2_adj = np.clip(t2_i - np.float32(0.0065) * dz, 180.0, 340.0).astype(np.float32)
-            sp_adj = (
-                sp_i
-                * np.exp((-np.float32(GRAVITY_M_S2) * dz) / (np.float32(R_D) * np.clip(t2_i, 200.0, 330.0)))
-            ).astype(np.float32)
-            d2_adj = np.minimum(d2_i - np.float32(0.002) * dz, t2_adj)
+    for c_i, g_file in enumerate(glob_files):
+        with np.load(g_file) as npz3:
+            ep3 = np.asarray(npz3["epoch_s"], dtype=np.int64)
+            if stencil_3d is None:
+                stencil_3d = _precompute_bilinear_stencil(
+                    npz3["lat"], npz3["lon"], spec_c.lat2d, spec_c.lon2d, periodic_lon=True
+                )
+            # Match against EU surface file covering these timestamps
+            ep_match_parts: List[Tuple[np.ndarray, np.ndarray, np.ndarray, Path, Any]] = []
+            for e_ep, (e_file, st_sfc) in zip(eu_ep_list, eu_data_list):
+                comm, i3, ie = np.intersect1d(ep3, e_ep, return_indices=True)
+                if comm.size > 0:
+                    # Skip timestamps already emitted from earlier files
+                    keep_new = np.array([int(t) not in seen_epochs for t in comm], dtype=bool)
+                    if np.any(keep_new):
+                        seen_epochs.update(int(t) for t in comm[keep_new])
+                        ep_match_parts.append((comm[keep_new], i3[keep_new], ie[keep_new], e_file, st_sfc))
+            if not ep_match_parts:
+                continue
 
-            st_arr[:, VAR2D_IDX["ps"]] = np.where(np.isfinite(sp_adj), sp_adj, 101_325.0)
-            st_arr[:, VAR2D_IDX["t2m"]] = np.where(np.isfinite(t2_adj), t2_adj, 285.0)
-            st_arr[:, VAR2D_IDX["q2m"]] = _q_from_dewpoint_pa(
-                np.where(np.isfinite(d2_adj), d2_adj, st_arr[:, VAR2D_IDX["t2m"]]),
-                st_arr[:, VAR2D_IDX["ps"]],
-                t_k=st_arr[:, VAR2D_IDX["t2m"]],
-            ).astype(np.float32)
-            st_arr[:, VAR2D_IDX["u10"]] = np.where(np.isfinite(u10_i), u10_i, 0.0)
-            st_arr[:, VAR2D_IDX["v10"]] = np.where(np.isfinite(v10_i), v10_i, 0.0)
-            st_arr[:, VAR2D_IDX["sst"]] = np.where(np.isfinite(sst_i), sst_i, np.clip(st_arr[:, VAR2D_IDX["t2m"]], 271.15, 310.0))
+            sub_chunks: List[np.ndarray] = []
+            sub_eps: List[np.ndarray] = []
+            for comm, i3, ie, e_file, st_sfc in ep_match_parts:
+                with np.load(e_file) as npzs:
+                    nt = len(comm)
+                    st_arr = np.zeros((nt, C_STATE, spec_c.ny, spec_c.nx), dtype=np.float32)
+                    t3_src = np.asarray(npz3["t"][i3], dtype=np.float32)
+                    q3_src = np.maximum(np.asarray(npz3["q"][i3], dtype=np.float32), 1e-8)
+                    st_arr[:, VAR3D_SLICES["T"]] = _apply_stencil(t3_src, stencil_3d)
+                    st_arr[:, VAR3D_SLICES["u"]] = _apply_stencil(np.asarray(npz3["u"][i3], dtype=np.float32), stencil_3d)
+                    st_arr[:, VAR3D_SLICES["v"]] = _apply_stencil(np.asarray(npz3["v"][i3], dtype=np.float32), stencil_3d)
+                    st_arr[:, VAR3D_SLICES["qv"]] = np.maximum(_apply_stencil(q3_src, stencil_3d), 1e-8)
+                    if "qc" in npz3.files and "qr" in npz3.files:
+                        st_arr[:, VAR3D_SLICES["qc"]] = np.clip(_apply_stencil(np.asarray(npz3["qc"][i3], dtype=np.float32), stencil_3d), 0.0, 0.015)
+                        st_arr[:, VAR3D_SLICES["qr"]] = np.clip(_apply_stencil(np.asarray(npz3["qr"][i3], dtype=np.float32), stencil_3d), 0.0, 0.015)
+                    else:
+                        qc_3d, qr_3d = _estimate_qc_qr_proxy(
+                            st_arr[:, VAR3D_SLICES["T"]],
+                            st_arr[:, VAR3D_SLICES["qv"]],
+                            _apply_stencil(np.asarray(npz3["tcc"][i3], dtype=np.float32), stencil_3d),
+                            _apply_stencil(np.asarray(npz3["tp6"][i3], dtype=np.float32), stencil_3d),
+                        )
+                        st_arr[:, VAR3D_SLICES["qc"]] = qc_3d
+                        st_arr[:, VAR3D_SLICES["qr"]] = qr_3d
 
-            epoch_chunks.append(common_ep)
-            state_chunks.append(st_arr)
-            logger.info("[lam_bnl_ns_de_2p5km] Assembled year %d (%d steps)", yr, nt)
+                    sp_i = _apply_stencil(np.asarray(npzs["sp"][ie], dtype=np.float32), st_sfc)
+                    t2_i = _apply_stencil(np.asarray(npzs["t2m"][ie], dtype=np.float32), st_sfc)
+                    d2_i = _apply_stencil(np.asarray(npzs["d2m"][ie], dtype=np.float32), st_sfc)
+                    u10_i = _apply_stencil(np.asarray(npzs["u10"][ie], dtype=np.float32), st_sfc)
+                    v10_i = _apply_stencil(np.asarray(npzs["v10"][ie], dtype=np.float32), st_sfc)
+                    sst_raw = np.asarray(npzs["sst"][ie], dtype=np.float32)
+                    t2_raw = np.asarray(npzs["t2m"][ie], dtype=np.float32)
+                    sst_filled = np.where(np.isfinite(sst_raw), sst_raw, np.clip(t2_raw, 271.15, 310.0))
+                    sst_i = np.clip(_apply_stencil(sst_filled, st_sfc), 271.15, 310.0)
+
+                    dz = (hs_c - hs_era5_c)[None, :, :]
+                    t2_adj = np.clip(t2_i - np.float32(0.0065) * dz, 180.0, 340.0).astype(np.float32)
+                    sp_adj = (
+                        sp_i
+                        * np.exp((-np.float32(GRAVITY_M_S2) * dz) / (np.float32(R_D) * np.clip(t2_i, 200.0, 330.0)))
+                    ).astype(np.float32)
+                    d2_adj = np.minimum(d2_i - np.float32(0.002) * dz, t2_adj)
+
+                    st_arr[:, VAR2D_IDX["ps"]] = np.where(np.isfinite(sp_adj), sp_adj, 101_325.0)
+                    st_arr[:, VAR2D_IDX["t2m"]] = np.where(np.isfinite(t2_adj), t2_adj, 285.0)
+                    st_arr[:, VAR2D_IDX["q2m"]] = _q_from_dewpoint_pa(
+                        np.where(np.isfinite(d2_adj), d2_adj, st_arr[:, VAR2D_IDX["t2m"]]),
+                        st_arr[:, VAR2D_IDX["ps"]],
+                        t_k=st_arr[:, VAR2D_IDX["t2m"]],
+                    ).astype(np.float32)
+                    st_arr[:, VAR2D_IDX["u10"]] = np.where(np.isfinite(u10_i), u10_i, 0.0)
+                    st_arr[:, VAR2D_IDX["v10"]] = np.where(np.isfinite(v10_i), v10_i, 0.0)
+                    st_arr[:, VAR2D_IDX["sst"]] = np.where(np.isfinite(sst_i), sst_i, np.clip(st_arr[:, VAR2D_IDX["t2m"]], 271.15, 310.0))
+                    sub_chunks.append(st_arr)
+                    sub_eps.append(comm)
+
+            st_cat = np.concatenate(sub_chunks, axis=0) if len(sub_chunks) > 1 else sub_chunks[0]
+            ep_cat = np.concatenate(sub_eps, axis=0) if len(sub_eps) > 1 else sub_eps[0]
+            cf = tmp_dir / f"chunk_{c_i:03d}.npy"
+            np.save(cf, st_cat)
+            chunk_files.append(cf)
+            epoch_chunks.append(ep_cat)
+            del st_cat
+            logger.info("[%s] Assembled %s (%d steps)", domain_family, g_file.name, len(ep_cat))
 
     epochs_all = np.concatenate(epoch_chunks, axis=0)
-    states_all = np.concatenate(state_chunks, axis=0)
-    # 5.03 yrs (2018-01-01..2023-01-10): Train 2018..2020 (3 yrs), 14d buffer, Val 2021-01-15..2022-01-15 (4 seasons), 14d buffer, Test 2022-01-30..2023-01-10
-    return _write_compiled_zarr_and_wx1(
-        compiled_dir,
+    states_all = np.lib.format.open_memmap(
+        tmp_dir / "state_all.npy", mode="w+", dtype=np.float32,
+        shape=(len(epochs_all), C_STATE, spec_c.ny, spec_c.nx),
+    )
+    t_off = 0
+    for cf, ep_c in zip(chunk_files, epoch_chunks):
+        part = np.load(cf, mmap_mode="r")
+        states_all[t_off : t_off + len(ep_c)] = part
+        t_off += len(ep_c)
+        del part
+    states_all.flush()
+
+    try:
+        return _write_compiled_zarr_and_wx1(
+            compiled_dir,
+            domain_family,
+            spec_c,
+            epochs_all,
+            states_all,
+            static_arr,
+            hs_c,
+            lsm_c,
+            extra_meta={"source": f"WB2+CDS/ARCO ERA5 {start_year}..{end_year} -> {domain_family} 64x64"},
+        )
+    finally:
+        del states_all
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def build_era5_lam_dataset(
+    data_root: Path = DEFAULT_AI_DATA_ROOT,
+    *,
+    wb2_years: Sequence[int] = tuple(range(2010, 2027)),
+    force_recompile: bool = False,
+    start_year: Optional[int] = None,
+    end_year: Optional[int] = None,
+    max_cds_workers: int = 1,
+) -> Dict[str, Any]:
+    s_yr = int(start_year if start_year is not None else min(wb2_years))
+    e_yr = int(end_year if end_year is not None else max(wb2_years))
+    return _build_projected_era5_dataset(
         "lam_bnl_ns_de_2p5km",
-        spec_c,
-        epochs_all,
-        states_all,
-        static_4,
-        hs_c,
-        lsm_c,
-        train_end_utc="2020-12-31T18:00:00Z",
-        val_end_utc="2022-01-15T18:00:00Z",
-        extra_meta={"source": "ARCO/WB2 240x121 EU sfc + 64x32 3D synoptic -> LCC 64x64"},
+        data_root=Path(data_root),
+        start_year=s_yr,
+        end_year=e_yr,
+        force_recompile=force_recompile,
+    )
+
+
+def build_era5_d2_eu_dataset(
+    data_root: Path = DEFAULT_AI_DATA_ROOT,
+    *,
+    start_year: int = 2010,
+    end_year: int = 2026,
+    force_recompile: bool = False,
+) -> Dict[str, Any]:
+    return _build_projected_era5_dataset(
+        "d2_eu_lcc",
+        data_root=Path(data_root),
+        start_year=int(start_year),
+        end_year=int(end_year),
+        force_recompile=force_recompile,
     )
 
 
@@ -787,12 +1429,15 @@ def _fetch_wb2_global_zarr_year(
 def build_era5_global_dataset(
     data_root: Path = DEFAULT_AI_DATA_ROOT,
     *,
-    wb2_years: Sequence[int] = tuple(range(2018, 2024)),
+    wb2_years: Sequence[int] = tuple(range(2010, 2027)),
     cds_extra_years: Sequence[int] = (),
-    fetch_cds_extra: bool = False,
+    fetch_cds_extra: bool = True,
     force_recompile: bool = False,
+    start_year: Optional[int] = None,
+    end_year: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Build 5+ year (2018-01-01..2023-01-10) 6-hourly global dataset on 32x64 grid from ARCO/WB2."""
+    """Build multi-year (2010..Dec 2026) 6-hourly global dataset on 32x64 grid from WB2 + CDS/ARCO."""
+    data_root = Path(data_root)
     compiled_dir = data_root / "compiled"
     split_json = compiled_dir / "d1_global_split.json"
     zarr_p = compiled_dir / "d1_global.zarr"
@@ -806,186 +1451,95 @@ def build_era5_global_dataset(
             "split": json.loads(split_json.read_text(encoding="utf-8")),
         }
 
+    s_yr = int(start_year if start_year is not None else min(wb2_years))
+    e_yr = int(end_year if end_year is not None else max(list(wb2_years) + list(cds_extra_years)))
     raw_dir = data_root / "raw_era5_global"
+    raw_lam_dir = data_root / "raw_era5_lam"
     raw_dir.mkdir(parents=True, exist_ok=True)
     spec_g = build_analysis_domain_spec("d1_global", nz=65)
 
-    # 1. Fetch WeatherBench2 64x32 years in parallel (2 workers saturate 1.1 MB/s downlink cleanly)
+    wb2_only = [yr for yr in range(s_yr, min(e_yr, 2023) + 1)]
     wb2_files: Dict[int, Path] = {}
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        futs = {pool.submit(_fetch_wb2_global_zarr_year, yr, raw_dir): yr for yr in wb2_years}
-        for fut in as_completed(futs):
-            yr = futs[fut]
-            wb2_files[yr] = fut.result()
-            logger.info("[d1_global] WB2 64x32 ready for year %d", yr)
+    if wb2_only:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futs = {pool.submit(_fetch_wb2_global_zarr_year, yr, raw_dir): yr for yr in wb2_only}
+            for fut in as_completed(futs):
+                yr = futs[fut]
+                wb2_files[yr] = fut.result()
+                logger.info("[d1_global] WB2 64x32 ready for year %d", yr)
 
-    # 2. Optionally fetch CDS extra years sequentially at [5.625, 5.625] coarse global grid (+ clwc/crwc!)
-    cds_yr_files: List[Tuple[int, List[Path], List[Path]]] = []
-    if fetch_cds_extra and cds_extra_years:
-        pl_vars_g = [
-            "temperature",
-            "u_component_of_wind",
-            "v_component_of_wind",
-            "specific_humidity",
-            "specific_cloud_liquid_water_content",
-            "specific_rain_water_content",
-        ]
-        sfc_vars_g = [
-            "surface_pressure",
-            "2m_temperature",
-            "2m_dewpoint_temperature",
-            "10m_u_component_of_wind",
-            "10m_v_component_of_wind",
-            "sea_surface_temperature",
-            "skin_temperature",
-        ]
-        plev_strs = [str(int(round(p))) for p in AI_PLEV_HPA]
-        pl_bimonths = [[f"{m:02d}", f"{m + 1:02d}"] for m in range(1, 13, 2)]
-        sfc_halves = [[f"{m:02d}" for m in range(1, 7)], [f"{m:02d}" for m in range(7, 13)]]
-        for yr in cds_extra_years:
-            pl_paths: List[Path] = []
-            sfc_paths: List[Path] = []
-            try:
-                for mos in pl_bimonths:
-                    pl_paths.extend(
-                        download_cds_era5_adaptive(
-                            "reanalysis-era5-pressure-levels",
-                            pl_vars_g,
-                            yr,
-                            mos,
-                            raw_dir / "era5_glob_pl",
-                            pressure_levels=plev_strs,
-                            grid=[5.625, 5.625],
-                        )
-                    )
-                for mos in sfc_halves:
-                    sfc_paths.extend(
-                        download_cds_era5_adaptive(
-                            "reanalysis-era5-single-levels",
-                            sfc_vars_g,
-                            yr,
-                            mos,
-                            raw_dir / "era5_glob_sfc",
-                            grid=[5.625, 5.625],
-                        )
-                    )
-                if pl_paths and sfc_paths:
-                    cds_yr_files.append((yr, pl_paths, sfc_paths))
-                    logger.info("[d1_global] CDS 5.625deg ready for year %d", yr)
-            except Exception as exc:
-                logger.warning("[d1_global] CDS extra year %d skipped (%s); WB2 years still valid.", yr, exc)
+    glob_files: List[Path] = [wb2_files[yr] for yr in sorted(wb2_files)]
+    if fetch_cds_extra and e_yr >= 2023:
+        cds_yrs = sorted(set(list(range(max(s_yr, 2023), min(e_yr, 2026) + 1)) + list(cds_extra_years)))
+        max_ep = 0
+        for yr in cds_yrs:
+            gp = _fetch_cds_global_year_npz(yr, raw_dir, raw_lam_dir=raw_lam_dir)
+            if gp is not None:
+                glob_files.append(gp)
+                with np.load(gp) as z:
+                    max_ep = max(max_ep, int(z["epoch_s"].max()))
+        if e_yr >= 2026 and max_ep > 0:
+            tg, _ = _fetch_arco_recent_tail_npz(max_ep, raw_dir, raw_lam_dir)
+            if tg is not None:
+                glob_files.append(tg)
 
-    epoch_chunks: List[np.ndarray] = []
-    state_chunks: List[np.ndarray] = []
+    DEFAULT_TMP_BUILD_ROOT.mkdir(parents=True, exist_ok=True)
+    tmp_dir = DEFAULT_TMP_BUILD_ROOT / "_tmp_d1_global"
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
     hs_g: Optional[np.ndarray] = None
     lsm_g: Optional[np.ndarray] = None
+    seen_ep: set[int] = set()
+    epoch_chunks: List[np.ndarray] = []
+    chunk_files: List[Path] = []
 
-    for yr in sorted(wb2_files):
-        with np.load(wb2_files[yr]) as npz:
-            ep = np.asarray(npz["epoch_s"], dtype=np.int64)
-            nt = len(ep)
-            if hs_g is None:
-                z_s = np.asarray(npz["z_sfc"], dtype=np.float32)
-                if z_s.ndim == 3:
-                    z_s = z_s[0]
-                hs_g = np.maximum(z_s / np.float32(GRAVITY_M_S2), 0.0).astype(np.float32)
-                lsm_raw = np.asarray(npz["lsm"], dtype=np.float32)
-                if lsm_raw.ndim == 3:
-                    lsm_raw = lsm_raw[0]
-                lsm_g = np.clip(lsm_raw, 0.0, 1.0).astype(np.float32)
-
-            st_arr = np.zeros((nt, C_STATE, spec_g.ny, spec_g.nx), dtype=np.float32)
-            t3 = np.asarray(npz["t"], dtype=np.float32)
-            q3 = np.maximum(np.asarray(npz["q"], dtype=np.float32), 1e-8)
-            st_arr[:, VAR3D_SLICES["T"]] = t3
-            st_arr[:, VAR3D_SLICES["u"]] = np.asarray(npz["u"], dtype=np.float32)
-            st_arr[:, VAR3D_SLICES["v"]] = np.asarray(npz["v"], dtype=np.float32)
-            st_arr[:, VAR3D_SLICES["qv"]] = q3
-            qc_p, qr_p = _estimate_qc_qr_proxy(t3, q3, npz["tcc"], npz["tp6"])
-            st_arr[:, VAR3D_SLICES["qc"]] = qc_p
-            st_arr[:, VAR3D_SLICES["qr"]] = qr_p
-
-            sp = np.asarray(npz["sp"], dtype=np.float32)
-            t2m = np.asarray(npz["t2m"], dtype=np.float32)
-            d2m = np.asarray(npz["d2m"], dtype=np.float32)
-            sst = np.asarray(npz["sst"], dtype=np.float32)
-            sst = np.where(np.isfinite(sst), sst, np.clip(t2m, 271.15, 310.0))
-            st_arr[:, VAR2D_IDX["ps"]] = sp
-            st_arr[:, VAR2D_IDX["t2m"]] = t2m
-            st_arr[:, VAR2D_IDX["q2m"]] = _q_from_dewpoint_pa(d2m, sp, t_k=t2m).astype(np.float32)
-            st_arr[:, VAR2D_IDX["u10"]] = np.asarray(npz["u10"], dtype=np.float32)
-            st_arr[:, VAR2D_IDX["v10"]] = np.asarray(npz["v10"], dtype=np.float32)
-            st_arr[:, VAR2D_IDX["sst"]] = np.clip(sst, 271.15, 310.0)
-
-            epoch_chunks.append(ep)
-            state_chunks.append(st_arr)
-
-    cds_stencil = None
-    has_2025_cds = False
-    for yr, pl_paths, sfc_paths in cds_yr_files:
-        pl_dss = [_std_cds_coords(d) for p in pl_paths if p.is_file() for d in _open_cds_netcdf_or_zip(p)]
-        sfc_dss = [_std_cds_coords(d) for p in sfc_paths if p.is_file() for d in _open_cds_netcdf_or_zip(p)]
-        if not pl_dss or not sfc_dss:
+    for c_i, g_file in enumerate(glob_files):
+        ep, st_arr, hs_c, lsm_c = _assemble_global_npz_chunk(g_file, spec_g)
+        if hs_g is None and hs_c is not None and lsm_c is not None:
+            hs_g, lsm_g = hs_c, lsm_c
+        keep = np.array([int(t) not in seen_ep for t in ep], dtype=bool)
+        if not np.any(keep):
             continue
-        ds_pl = (xr.combine_by_coords(pl_dss, combine_attrs="override") if len(pl_dss) > 1 else pl_dss[0]).sel(level=list(AI_PLEV_HPA), method="nearest")
-        ds_sfc = xr.combine_by_coords(sfc_dss, combine_attrs="override") if len(sfc_dss) > 1 else sfc_dss[0]
-        common_t = np.intersect1d(ds_pl["time"].values, ds_sfc["time"].values)
-        ds_pl = ds_pl.sel(time=common_t)
-        ds_sfc = ds_sfc.sel(time=common_t)
-        if cds_stencil is None:
-            cds_stencil = _precompute_bilinear_stencil(
-                ds_pl["latitude"].values,
-                ds_pl["longitude"].values,
-                spec_g.lat2d,
-                spec_g.lon2d,
-                periodic_lon=True,
-            )
-        nt = len(common_t)
-        st_arr = np.zeros((nt, C_STATE, spec_g.ny, spec_g.nx), dtype=np.float32)
-        for v_src, s_key in (("t", "T"), ("u", "u"), ("v", "v"), ("q", "qv"), ("clwc", "qc"), ("crwc", "qr")):
-            st_arr[:, VAR3D_SLICES[s_key]] = _apply_stencil(np.asarray(ds_pl[v_src].values, dtype=np.float32), cds_stencil)
-        for key in ("qv", "qc", "qr"):
-            np.maximum(st_arr[:, VAR3D_SLICES[key]], 1e-8 if key == "qv" else 0.0, out=st_arr[:, VAR3D_SLICES[key]])
-        sp_g = _apply_stencil(np.asarray(ds_sfc["sp"].values, dtype=np.float32), cds_stencil)
-        t2_g = _apply_stencil(np.asarray(ds_sfc["t2m"].values, dtype=np.float32), cds_stencil)
-        d2_g = _apply_stencil(np.asarray(ds_sfc["d2m"].values, dtype=np.float32), cds_stencil)
-        sst_raw = np.asarray(ds_sfc["sst"].values, dtype=np.float32)
-        skt_raw = np.asarray(ds_sfc["skt"].values, dtype=np.float32)
-        sst_g = np.clip(_apply_stencil(np.where(np.isfinite(sst_raw), sst_raw, skt_raw), cds_stencil), 271.15, 310.0)
-        st_arr[:, VAR2D_IDX["ps"]] = sp_g
-        st_arr[:, VAR2D_IDX["t2m"]] = t2_g
-        st_arr[:, VAR2D_IDX["q2m"]] = _q_from_dewpoint_pa(d2_g, sp_g, t_k=t2_g).astype(np.float32)
-        st_arr[:, VAR2D_IDX["u10"]] = _apply_stencil(np.asarray(ds_sfc["u10"].values, dtype=np.float32), cds_stencil)
-        st_arr[:, VAR2D_IDX["v10"]] = _apply_stencil(np.asarray(ds_sfc["v10"].values, dtype=np.float32), cds_stencil)
-        st_arr[:, VAR2D_IDX["sst"]] = sst_g
-        epoch_chunks.append(np.asarray(common_t, dtype="datetime64[s]").astype(np.int64))
-        state_chunks.append(st_arr)
-        if yr >= 2025:
-            has_2025_cds = True
+        ep = ep[keep]
+        st_arr = st_arr[keep]
+        seen_ep.update(int(t) for t in ep)
+        cf = tmp_dir / f"g_{c_i:03d}.npy"
+        np.save(cf, st_arr)
+        chunk_files.append(cf)
+        epoch_chunks.append(ep)
+        del st_arr
 
     assert hs_g is not None and lsm_g is not None
-    static_4 = _build_static_conditioning(spec_g, hs_g, lsm_g)
+    static_arr = _build_static_conditioning(spec_g, hs_g, lsm_g)
     epochs_all = np.concatenate(epoch_chunks, axis=0)
-    states_all = np.concatenate(state_chunks, axis=0)
-
-    if has_2025_cds:
-        tr_end, va_end = "2022-12-31T18:00:00Z", "2024-01-15T18:00:00Z"
-    else:
-        tr_end, va_end = "2020-12-31T18:00:00Z", "2022-01-15T18:00:00Z"
-
-    return _write_compiled_zarr_and_wx1(
-        compiled_dir,
-        "d1_global",
-        spec_g,
-        epochs_all,
-        states_all,
-        static_4,
-        hs_g,
-        lsm_g,
-        train_end_utc=tr_end,
-        val_end_utc=va_end,
-        extra_meta={"source": "WB2/ARCO-ERA5 64x32"},
+    states_all = np.lib.format.open_memmap(
+        tmp_dir / "state_all.npy", mode="w+", dtype=np.float32,
+        shape=(len(epochs_all), C_STATE, spec_g.ny, spec_g.nx),
     )
+    t_off = 0
+    for cf, ep_c in zip(chunk_files, epoch_chunks):
+        part = np.load(cf, mmap_mode="r")
+        states_all[t_off : t_off + len(ep_c)] = part
+        t_off += len(ep_c)
+        del part
+    states_all.flush()
+
+    try:
+        return _write_compiled_zarr_and_wx1(
+            compiled_dir,
+            "d1_global",
+            spec_g,
+            epochs_all,
+            states_all,
+            static_arr,
+            hs_g,
+            lsm_g,
+            extra_meta={"source": f"WB2+CDS/ARCO-ERA5 64x32 ({s_yr}..{e_yr})"},
+        )
+    finally:
+        del states_all
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1015,17 +1569,19 @@ def _finalize_obs_df(rows: List[Dict[str, Any]]) -> pd.DataFrame:
 def harvest_knmi_hourly_archive(
     raw_obs_dir: Path,
     *,
-    min_year: int = 2016,
+    min_year: int = 2010,
     max_year: int = 2026,
 ) -> pd.DataFrame:
     """Download & parse official KNMI hourly station archives (`cdn.knmi.nl`) for 6-hourly synoptic times."""
     kdir = raw_obs_dir / "knmi"
     kdir.mkdir(parents=True, exist_ok=True)
-    cache_pq = kdir / "knmi_hourly_compiled.parquet"
+    cache_pq = kdir / f"knmi_hourly_{min_year}_{max_year}_compiled.parquet"
     if cache_pq.is_file() and cache_pq.stat().st_size > 10_000:
         return pd.read_parquet(cache_pq)
 
     decades = ["2011-2020", "2021-2030"]
+    if min_year <= 2010:
+        decades = ["2001-2010"] + decades
     jobs = []
     for stn_wmo, (lat, lon, elev, _name) in KNMI_STATIONS.items():
         stn_num = int(stn_wmo[-3:])
@@ -1147,13 +1703,13 @@ def harvest_dwd_cdc_hourly_archive(
     *,
     bbox: Tuple[float, float, float, float] = (47.2, 56.5, 5.5, 13.5),
     max_stations: int = 120,
-    min_year: int = 2016,
+    min_year: int = 2010,
     max_year: int = 2026,
 ) -> pd.DataFrame:
     """Download & parse DWD CDC historical + recent hourly archives (TU, P0, FF)."""
     ddir = raw_obs_dir / "dwd"
     ddir.mkdir(parents=True, exist_ok=True)
-    cache_pq = ddir / "dwd_cdc_hourly_compiled.parquet"
+    cache_pq = ddir / f"dwd_cdc_hourly_{min_year}_{max_year}_compiled.parquet"
     if cache_pq.is_file() and cache_pq.stat().st_size > 10_000:
         return pd.read_parquet(cache_pq)
 
@@ -1304,111 +1860,77 @@ def harvest_dwd_cdc_hourly_archive(
     return df
 
 
-def harvest_cmems_marine_archive(
-    raw_obs_dir: Path,
-    *,
-    bbox: Tuple[float, float, float, float] = (47.0, 58.0, -5.0, 13.0),
-    years: Sequence[int] = tuple(range(2019, 2027)),
-    tag: str = "lam",
-) -> pd.DataFrame:
-    """Fetch multi-year Copernicus Marine 013_030 (`history` + `monthly`) keeping raw `value_qc in {1,2,3,4}`."""
-    cdir = raw_obs_dir / "cmems"
-    cdir.mkdir(parents=True, exist_ok=True)
-    cache_pq = cdir / f"cmems_013_030_{tag}_compiled.parquet"
-    if cache_pq.is_file() and cache_pq.stat().st_size > 2_000:
-        return pd.read_parquet(cache_pq)
+def _parse_cmems_month_df(raw_df: pd.DataFrame) -> pd.DataFrame:
+    """Convert raw Copernicus Marine 013_030 dataframe into deduplicated 6-hourly SI observation rows."""
+    if raw_df is None or len(raw_df) == 0:
+        return _empty_obs_df()
 
-    import copernicusmarine
-
-    req_vars = ["TEMP", "ATMS", "DRYT", "DEWT", "WSPD", "WDIR"]
-    windows: List[Tuple[str, str, str, str]] = []
-    for yr in years:
-        if yr <= 2025:
-            windows.append((f"{yr}_h1", "history", f"{yr}-01-01T00:00:00", f"{yr}-06-30T23:59:59"))
-            windows.append((f"{yr}_h2", "history", f"{yr}-07-01T00:00:00", f"{yr}-12-31T23:59:59"))
-        else:
-            windows.append((f"{yr}_m1", "monthly", f"{yr}-01-01T00:00:00", f"{yr}-06-30T23:59:59"))
-            windows.append((f"{yr}_m2", "monthly", f"{yr}-07-01T00:00:00", f"{yr}-10-31T23:59:59"))
-
-    def _fetch_win(w):
-        wtag, part, s_dt, e_dt = w
-        w_pq = cdir / f"cmems_raw_{tag}_{wtag}.parquet"
-        if w_pq.is_file():
-            return pd.read_parquet(w_pq)
-        try:
-            df_w = copernicusmarine.read_dataframe(
-                dataset_id="cmems_obs-ins_glo_phybgcwav_mynrt_na_irr",
-                dataset_part=part,
-                variables=req_vars,
-                minimum_latitude=float(bbox[0]),
-                maximum_latitude=float(bbox[1]),
-                minimum_longitude=float(bbox[2]),
-                maximum_longitude=float(bbox[3]),
-                minimum_depth=0.0,
-                maximum_depth=10.0,
-                start_datetime=s_dt,
-                end_datetime=e_dt,
-                disable_progress_bar=True,
-            )
-            if df_w is None or len(df_w) == 0:
-                return pd.DataFrame()
-            df_w.to_parquet(w_pq, index=False)
-            return df_w
-        except Exception as exc:
-            logger.warning("[obs/cmems] Window %s skipped: %s", wtag, exc)
-            return pd.DataFrame()
-
-    raw_dfs: List[pd.DataFrame] = []
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        for df_w in pool.map(_fetch_win, windows):
-            if df_w is not None and len(df_w) > 0:
-                raw_dfs.append(df_w)
-
-    if not raw_dfs:
-        df_empty = _empty_obs_df()
-        df_empty.to_parquet(cache_pq, index=False)
-        return df_empty
-
-    work = pd.concat(raw_dfs, ignore_index=True)
+    work = raw_df.copy()
     work["qc_i"] = pd.to_numeric(work["value_qc"], errors="coerce")
     work = work[work["qc_i"].isin([1, 2, 3, 4])].copy()
+    if len(work) == 0:
+        return _empty_obs_df()
     work["lat_f"] = pd.to_numeric(work["latitude"], errors="coerce")
     work["lon_f"] = pd.to_numeric(work["longitude"], errors="coerce")
     work["val_f"] = pd.to_numeric(work["value"], errors="coerce")
     t_parsed = pd.to_datetime(work["time"], utc=True, errors="coerce")
     work["ep_raw"] = (t_parsed - pd.Timestamp("1970-01-01", tz="UTC")).dt.total_seconds()
     work = work[work["lat_f"].notna() & work["lon_f"].notna() & work["val_f"].notna() & work["ep_raw"].notna()].copy()
-    # Snap to nearest 6-hourly synoptic window within +-90 min
+    if len(work) == 0:
+        return _empty_obs_df()
+
     syn = np.round(work["ep_raw"].to_numpy(dtype=np.float64) / 21_600.0) * 21_600.0
     work["syn_ep"] = syn.astype(np.int64)
     work["dt_abs"] = np.abs(work["ep_raw"] - syn)
     work = work[work["dt_abs"] <= 5400.0].copy()
+    if len(work) == 0:
+        return _empty_obs_df()
     work["lon_f"] = ((work["lon_f"] + 180.0) % 360.0) - 180.0
     work["var_s"] = work["variable"].astype(str)
     work["sid"] = "cmems_" + work["platform_id"].astype(str)
     work = work.sort_values("dt_abs").drop_duplicates(subset=["sid", "syn_ep", "var_s"], keep="first")
 
     rows: List[Dict[str, Any]] = []
-    # Pair WSPD/WDIR cleanly
-    w_df = work[work["var_s"].isin(["WSPD", "WDIR"])].pivot_table(
+    # Pair WSPD/WDIR and fallback WSPE/WSPN
+    w_df = work[work["var_s"].isin(["WSPD", "WDIR", "WSPE", "WSPN"])].pivot_table(
         index=["sid", "syn_ep", "lat_f", "lon_f"],
         columns="var_s",
         values=["val_f", "qc_i"],
         aggfunc="first",
     )
-    if "WSPD" in w_df.columns.get_level_values(1) and "WDIR" in w_df.columns.get_level_values(1):
+    cols_lvl = set(w_df.columns.get_level_values(1)) if len(w_df) else set()
+    if len(w_df):
+        has_sd = "WSPD" in cols_lvl and "WDIR" in cols_lvl
+        has_en = "WSPE" in cols_lvl and "WSPN" in cols_lvl
         for (sid, syn_ep, lat_f, lon_f), r in w_df.iterrows():
-            ws = r[("val_f", "WSPD")]
-            wd = r[("val_f", "WDIR")]
-            qc_w = max(int(r[("qc_i", "WSPD")]), int(r[("qc_i", "WDIR")])) if (pd.notna(r[("qc_i", "WSPD")]) and pd.notna(r[("qc_i", "WDIR")])) else 4
-            if pd.notna(ws) and pd.notna(wd) and 0.0 <= ws <= 75.0 and 0.0 <= wd <= 360.0:
-                rad = math.radians(float(wd))
-                rows.append({"epoch_s": int(syn_ep), "lat": float(lat_f), "lon": float(lon_f), "elev_m": 0.0, "pressure_pa": np.nan,
-                             "var_type": "u_geo", "value": -float(ws) * math.sin(rad), "sigma_obs": 1.8, "provider": "cmems", "station_id": sid, "provider_qc": qc_w})
-                rows.append({"epoch_s": int(syn_ep), "lat": float(lat_f), "lon": float(lon_f), "elev_m": 0.0, "pressure_pa": np.nan,
-                             "var_type": "v_geo", "value": -float(ws) * math.cos(rad), "sigma_obs": 1.8, "provider": "cmems", "station_id": sid, "provider_qc": qc_w})
+            emitted_w = False
+            if has_sd:
+                ws, wd = r[("val_f", "WSPD")], r[("val_f", "WDIR")]
+                if pd.notna(ws) and pd.notna(wd) and 0.0 <= ws <= 75.0 and 0.0 <= wd <= 360.0:
+                    qc_w = max(int(r[("qc_i", "WSPD")]), int(r[("qc_i", "WDIR")]))
+                    rad = math.radians(float(wd))
+                    rows.append({"epoch_s": int(syn_ep), "lat": float(lat_f), "lon": float(lon_f), "elev_m": 0.0, "pressure_pa": np.nan,
+                                 "var_type": "u_geo", "value": -float(ws) * math.sin(rad), "sigma_obs": 1.8, "provider": "cmems", "station_id": sid, "provider_qc": qc_w})
+                    rows.append({"epoch_s": int(syn_ep), "lat": float(lat_f), "lon": float(lon_f), "elev_m": 0.0, "pressure_pa": np.nan,
+                                 "var_type": "v_geo", "value": -float(ws) * math.cos(rad), "sigma_obs": 1.8, "provider": "cmems", "station_id": sid, "provider_qc": qc_w})
+                    emitted_w = True
+            if (not emitted_w) and has_en:
+                ue, vn = r[("val_f", "WSPE")], r[("val_f", "WSPN")]
+                if pd.notna(ue) and pd.notna(vn) and abs(ue) <= 75.0 and abs(vn) <= 75.0:
+                    qc_w = max(int(r[("qc_i", "WSPE")]), int(r[("qc_i", "WSPN")]))
+                    rows.append({"epoch_s": int(syn_ep), "lat": float(lat_f), "lon": float(lon_f), "elev_m": 0.0, "pressure_pa": np.nan,
+                                 "var_type": "u_geo", "value": float(ue), "sigma_obs": 1.8, "provider": "cmems", "station_id": sid, "provider_qc": qc_w})
+                    rows.append({"epoch_s": int(syn_ep), "lat": float(lat_f), "lon": float(lon_f), "elev_m": 0.0, "pressure_pa": np.nan,
+                                 "var_type": "v_geo", "value": float(vn), "sigma_obs": 1.8, "provider": "cmems", "station_id": sid, "provider_qc": qc_w})
 
-    for row in work[~work["var_s"].isin(["WSPD", "WDIR"])].itertuples(index=False):
+    # Lookup air temp (DRYT) by (sid, syn_ep) for RELH->qv2m Magnus-Tetens conversion
+    dryt_map: Dict[Tuple[str, int], float] = {}
+    for row in work[work["var_s"] == "DRYT"].itertuples(index=False):
+        if -60.0 <= float(row.val_f) <= 55.0:
+            dryt_map[(str(row.sid), int(row.syn_ep))] = float(row.val_f) + 273.15
+
+    emitted_q: set[Tuple[str, int]] = set()
+    for row in work[~work["var_s"].isin(["WSPD", "WDIR", "WSPE", "WSPN", "RELH"])].itertuples(index=False):
         vs = row.var_s
         vf = float(row.val_f)
         qc_i = int(row.qc_i)
@@ -1429,9 +1951,137 @@ def harvest_cmems_marine_archive(
             qv_v = float(_qsat_water_vec(np.array([vf + 273.15]), np.array([101_325.0]))[0])
             rows.append({"epoch_s": ep, "lat": lat_f, "lon": lon_f, "elev_m": 0.0, "pressure_pa": np.nan,
                          "var_type": "qv2m", "value": qv_v, "sigma_obs": 1.3e-3, "provider": "cmems", "station_id": sid, "provider_qc": qc_i})
+            emitted_q.add((sid, ep))
 
-    df_out = _finalize_obs_df(rows)
-    df_out.to_parquet(cache_pq, index=False)
+    for row in work[work["var_s"] == "RELH"].itertuples(index=False):
+        sid, ep = str(row.sid), int(row.syn_ep)
+        if (sid, ep) in emitted_q:
+            continue
+        t_k = dryt_map.get((sid, ep))
+        rh_pct = float(row.val_f)
+        if t_k is not None and 0.0 <= rh_pct <= 105.0:
+            qv_v = min(max(rh_pct, 1.0), 100.0) * 0.01 * float(_qsat_water_vec(np.array([t_k]), np.array([101_325.0]))[0])
+            rows.append({"epoch_s": ep, "lat": float(row.lat_f), "lon": float(row.lon_f), "elev_m": 0.0, "pressure_pa": np.nan,
+                         "var_type": "qv2m", "value": qv_v, "sigma_obs": 1.5e-3, "provider": "cmems", "station_id": sid, "provider_qc": int(row.qc_i)})
+
+    return _finalize_obs_df(rows)
+
+
+def _fetch_cmems_slice_with_retry(
+    copernicusmarine,
+    part: str,
+    req_vars: List[str],
+    bbox: Tuple[float, float, float, float],
+    s_dt: str,
+    e_dt: str,
+    depth: int = 0,
+) -> pd.DataFrame:
+    """Query CMEMS 013_030 slice with retries, bounds clamping on `latest`, and timeout bisection."""
+    for attempt in range(1, 3):
+        try:
+            df_w = copernicusmarine.read_dataframe(
+                dataset_id="cmems_obs-ins_glo_phybgcwav_mynrt_na_irr",
+                dataset_part=part,
+                variables=req_vars,
+                minimum_latitude=float(bbox[0]),
+                maximum_latitude=float(bbox[1]),
+                minimum_longitude=float(bbox[2]),
+                maximum_longitude=float(bbox[3]),
+                minimum_depth=0.0,
+                maximum_depth=10.0,
+                start_datetime=s_dt,
+                end_datetime=e_dt,
+                disable_progress_bar=True,
+            )
+            return df_w if df_w is not None else pd.DataFrame()
+        except Exception as exc:
+            msg = str(exc)
+            # Clamp end_datetime if latest dataset ends slightly earlier than requested end
+            if "CoordinatesOutOfDatasetBounds" in msg or "exceed the dataset coordinates" in msg:
+                m_bound = re.findall(r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})", msg)
+                if m_bound:
+                    e_clamp = m_bound[-1].replace(" ", "T")
+                    if e_clamp > s_dt and e_clamp < e_dt:
+                        e_dt = e_clamp
+                        continue
+                return pd.DataFrame()
+            if attempt == 2:
+                if depth < 1:
+                    t0 = datetime.datetime.fromisoformat(s_dt)
+                    t1 = datetime.datetime.fromisoformat(e_dt)
+                    if (t1 - t0).days >= 6:
+                        t_mid = t0 + (t1 - t0) / 2
+                        d1 = _fetch_cmems_slice_with_retry(copernicusmarine, part, req_vars, bbox, s_dt, t_mid.strftime("%Y-%m-%dT23:59:59"), depth + 1)
+                        d2 = _fetch_cmems_slice_with_retry(copernicusmarine, part, req_vars, bbox, (t_mid + datetime.timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S"), e_dt, depth + 1)
+                        parts = [d for d in (d1, d2) if d is not None and len(d) > 0]
+                        return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+                logger.warning("[obs/cmems] %s %s..%s failed: %s", part, s_dt, e_dt, exc)
+                return pd.DataFrame()
+            time.sleep(2.5 * attempt)
+    return pd.DataFrame()
+
+
+def harvest_cmems_marine_archive(
+    raw_obs_dir: Path,
+    *,
+    bbox: Tuple[float, float, float, float] = (47.0, 58.0, -5.0, 13.0),
+    years: Sequence[int] = tuple(range(2010, 2027)),
+    tag: str = "lam",
+) -> pd.DataFrame:
+    """Fetch multi-year Copernicus Marine 013_030 (`history` + `monthly` + `latest`) keeping `value_qc in {1,2,3,4}`."""
+    cdir = raw_obs_dir / "cmems"
+    cdir.mkdir(parents=True, exist_ok=True)
+    y0, y1 = min(years), max(years)
+    cache_pq = cdir / f"cmems_013_030_{tag}_{y0}_{y1}_compiled.parquet"
+    if cache_pq.is_file() and cache_pq.stat().st_size > 2_000:
+        if y1 < datetime.datetime.now(datetime.timezone.utc).year or (time.time() - cache_pq.stat().st_mtime) < 43_200.0:
+            return pd.read_parquet(cache_pq)
+
+    import calendar
+    import copernicusmarine
+
+    req_vars = ["TEMP", "ATMS", "DRYT", "DEWT", "RELH", "WSPD", "WDIR", "WSPE", "WSPN"]
+    now_u = datetime.datetime.now(datetime.timezone.utc)
+    windows: List[Tuple[int, int, str, str, str]] = []
+    for yr in sorted(years):
+        max_m = 12 if yr < now_u.year else now_u.month
+        for mo in range(1, max_m + 1):
+            last_d = calendar.monthrange(yr, mo)[1]
+            s_dt = f"{yr:04d}-{mo:02d}-01T00:00:00"
+            e_dt = f"{yr:04d}-{mo:02d}-{last_d:02d}T23:59:59"
+            if yr <= 2020:
+                part = "history"
+            elif yr == now_u.year and mo == now_u.month:
+                part = "latest"
+                e_dt = now_u.strftime("%Y-%m-%dT%H:%M:%S")
+            else:
+                part = "monthly"
+            windows.append((yr, mo, part, s_dt, e_dt))
+
+    def _fetch_parse_month(w: Tuple[int, int, str, str, str]) -> pd.DataFrame:
+        yr, mo, part, s_dt, e_dt = w
+        syn_pq = cdir / f"cmems_syn_{tag}_{yr:04d}_{mo:02d}.parquet"
+        if syn_pq.is_file() and syn_pq.stat().st_size > 500:
+            if not (yr == now_u.year and mo == now_u.month):
+                return pd.read_parquet(syn_pq)
+
+        df_raw = _fetch_cmems_slice_with_retry(copernicusmarine, part, req_vars, bbox, s_dt, e_dt)
+        if len(df_raw) == 0 and part == "monthly":
+            df_raw = _fetch_cmems_slice_with_retry(copernicusmarine, "history", req_vars, bbox, s_dt, e_dt)
+        df_syn = _parse_cmems_month_df(df_raw)
+        if len(df_syn) > 0:
+            df_syn.to_parquet(syn_pq, index=False)
+        return df_syn
+
+    syn_parts: List[pd.DataFrame] = []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for df_m in pool.map(_fetch_parse_month, windows):
+            if df_m is not None and len(df_m) > 0:
+                syn_parts.append(df_m)
+
+    df_out = pd.concat(syn_parts, ignore_index=True) if syn_parts else _empty_obs_df()
+    if len(df_out) > 0:
+        df_out.to_parquet(cache_pq, index=False)
     logger.info("[obs/cmems_%s] Harvested %d rows (qc3/4=%d)", tag, len(df_out), int((df_out["provider_qc"] >= 3).sum()) if len(df_out) else 0)
     return df_out
 
@@ -1441,14 +2091,14 @@ def harvest_igra2_radiosondes(
     *,
     bbox: Optional[Tuple[float, float, float, float]] = None,
     max_stations: int = 80,
-    min_year: int = 2016,
+    min_year: int = 2010,
     max_year: int = 2026,
     tag: str = "lam",
 ) -> pd.DataFrame:
     """Download & parse IGRA2 radiosondes at canonical pressure levels (`T_ua, qv, u_geo, v_geo`)."""
     idir = raw_obs_dir / "igra2"
     idir.mkdir(parents=True, exist_ok=True)
-    cache_pq = idir / f"igra2_{tag}_compiled.parquet"
+    cache_pq = idir / f"igra2_{tag}_{min_year}_{max_year}_compiled.parquet"
     if cache_pq.is_file() and cache_pq.stat().st_size > 10_000:
         return pd.read_parquet(cache_pq)
 
@@ -1578,15 +2228,16 @@ def harvest_igra2_radiosondes(
 def harvest_wb2_metar_archive(
     raw_obs_dir: Path,
     *,
-    years: Sequence[int] = tuple(range(2016, 2024)),
+    years: Sequence[int] = tuple(range(2010, 2024)),
     lam_bbox: Tuple[float, float, float, float] = (47.0, 58.0, -5.0, 13.0),
     max_global_stations: int = 360,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Stream WeatherBench2 monthly METAR Parquet (`00/06/12/18Z`) for both LAM and thinned global sets."""
     mdir = raw_obs_dir / "metar"
     mdir.mkdir(parents=True, exist_ok=True)
-    lam_pq = mdir / "metar_lam_compiled.parquet"
-    glob_pq = mdir / "metar_global_compiled.parquet"
+    y0, y1 = min(years), max(years)
+    lam_pq = mdir / f"metar_lam_{y0}_{y1}_compiled.parquet"
+    glob_pq = mdir / f"metar_global_{y0}_{y1}_compiled.parquet"
     if lam_pq.is_file() and glob_pq.is_file() and lam_pq.stat().st_size > 10_000:
         return pd.read_parquet(lam_pq), pd.read_parquet(glob_pq)
 
@@ -1799,81 +2450,153 @@ def _write_obs_sample_wx1(df: pd.DataFrame, out_path: Path, dataset_id: str) -> 
 
 
 def build_all_datasets(
-    data_root: Path | str = DEFAULT_AI_DATA_ROOT,
+    data_root: Path | str = DEFAULT_EXTERNAL_DATA_ROOT,
     *,
-    domains: Sequence[str] = ("lam_bnl_ns_de_2p5km", "d1_global"),
+    domains: Sequence[str] = ("unified",),
+    start_year: int = 2010,
+    end_year: int = 2026,
     include_metar: bool = True,
     include_cmems: bool = True,
     force_recompile: bool = False,
 ) -> Dict[str, Any]:
-    """Orchestrate full multi-year real ERA5 + observation collection and leak-free compilation."""
+    """Orchestrate multi-year (default 2010..Dec 2026) real ERA5 + obs collection & unified normalizer fit."""
     root = Path(data_root)
     raw_obs = root / "raw_obs"
     compiled = root / "compiled"
     raw_obs.mkdir(parents=True, exist_ok=True)
     compiled.mkdir(parents=True, exist_ok=True)
 
-    doms = {resolve_domain_family(d) for d in domains}
-    summary: Dict[str, Any] = {"data_root": str(root)}
-    obs_years = tuple(range(2018, 2024))
+    doms: set[str] = set()
+    for d in domains:
+        fam = resolve_domain_family(d)
+        if fam == "unified" or str(d).strip().lower() == "all":
+            doms.update(["d1_global", "d2_eu_lcc", "lam_bnl_ns_de_2p5km"])
+        else:
+            doms.add(fam)
 
-    # Build Global ERA5 first (so d1_global training can start immediately in parallel with LAM download)
-    if "d1_global" in doms:
-        summary["d1_global"] = build_era5_global_dataset(root, wb2_years=obs_years, force_recompile=force_recompile)
+    summary: Dict[str, Any] = {"data_root": str(root), "start_year": int(start_year), "end_year": int(end_year)}
+    all_years = tuple(range(int(start_year), int(end_year) + 1))
+    metar_years = tuple(y for y in all_years if y <= 2023)
 
-    # Multi-year real observations (2018-2023 aligned to ERA5 span)
-    df_knmi = harvest_knmi_hourly_archive(raw_obs, min_year=2018, max_year=2023)
-    df_dwd = harvest_dwd_cdc_hourly_archive(raw_obs, min_year=2018, max_year=2023)
+    # Run ERA5 (WB2 + strictly sequential CDS 2023..2026 + ARCO Dec tail) concurrently with observation harvesters!
+    era5_fut = None
+    era5_pool = ThreadPoolExecutor(max_workers=1)
+    if doms:
+        era5_fut = era5_pool.submit(_ensure_era5_sources, root, start_year=start_year, end_year=end_year)
 
-    if "d1_global" in doms:
-        df_igra_glb = harvest_igra2_radiosondes(raw_obs, bbox=None, max_stations=96, min_year=2018, max_year=2023, tag="global")
-        df_cmems_glb = (
-            harvest_cmems_marine_archive(raw_obs, bbox=(35.0, 62.0, -45.0, 15.0), years=obs_years, tag="natl")
-            if include_cmems
+    try:
+        df_knmi = harvest_knmi_hourly_archive(raw_obs, min_year=start_year, max_year=end_year)
+        df_dwd = harvest_dwd_cdc_hourly_archive(raw_obs, min_year=start_year, max_year=end_year)
+
+        if "d1_global" in doms or "d2_eu_lcc" in doms:
+            df_cmems_eu_natl = (
+                harvest_cmems_marine_archive(raw_obs, bbox=(32.0, 68.0, -45.0, 35.0), years=all_years, tag="eu_natl")
+                if include_cmems
+                else _empty_obs_df()
+            )
+        else:
+            df_cmems_eu_natl = _empty_obs_df()
+
+        df_igra_glb = (
+            harvest_igra2_radiosondes(raw_obs, bbox=None, max_stations=96, min_year=start_year, max_year=end_year, tag="global")
+            if "d1_global" in doms
             else _empty_obs_df()
         )
-    else:
-        df_igra_glb, df_cmems_glb = _empty_obs_df(), _empty_obs_df()
-
-    if "lam_bnl_ns_de_2p5km" in doms:
-        df_cmems_lam = (
-            harvest_cmems_marine_archive(raw_obs, bbox=(47.0, 58.0, -5.0, 13.0), years=obs_years, tag="lam")
-            if include_cmems
+        df_igra_eu = (
+            harvest_igra2_radiosondes(raw_obs, bbox=(34.0, 68.0, -15.0, 34.0), max_stations=48, min_year=start_year, max_year=end_year, tag="eu")
+            if "d2_eu_lcc" in doms
             else _empty_obs_df()
         )
-        df_igra_lam = harvest_igra2_radiosondes(raw_obs, bbox=(47.0, 58.0, -5.0, 13.0), max_stations=24, min_year=2018, max_year=2023, tag="lam")
-    else:
-        df_cmems_lam, df_igra_lam = _empty_obs_df(), _empty_obs_df()
 
-    if include_metar:
-        df_metar_lam, df_metar_glb = harvest_wb2_metar_archive(raw_obs, years=obs_years)
-    else:
-        df_metar_lam, df_metar_glb = _empty_obs_df(), _empty_obs_df()
+        if "lam_bnl_ns_de_2p5km" in doms:
+            df_cmems_lam = (
+                harvest_cmems_marine_archive(raw_obs, bbox=(47.0, 58.0, -5.0, 13.0), years=all_years, tag="lam")
+                if include_cmems
+                else _empty_obs_df()
+            )
+            df_igra_lam = harvest_igra2_radiosondes(raw_obs, bbox=(47.0, 58.0, -5.0, 13.0), max_stations=24, min_year=start_year, max_year=end_year, tag="lam")
+        else:
+            df_cmems_lam, df_igra_lam = _empty_obs_df(), _empty_obs_df()
+
+        if include_metar and metar_years:
+            df_metar_lam, df_metar_glb = harvest_wb2_metar_archive(raw_obs, years=metar_years)
+        else:
+            df_metar_lam, df_metar_glb = _empty_obs_df(), _empty_obs_df()
+
+        if era5_fut is not None:
+            era5_fut.result()
+    finally:
+        era5_pool.shutdown(wait=True)
 
     if "d1_global" in doms:
-        glb_obs = pd.concat([df_igra_glb, df_cmems_glb, df_metar_glb, df_knmi, df_dwd], ignore_index=True)
-        glb_obs = glb_obs.sort_values("epoch_s").reset_index(drop=True)
-        obs_glb_pq = compiled / "obs_global.parquet"
-        glb_obs.to_parquet(obs_glb_pq, index=False)
-        _write_obs_sample_wx1(glb_obs, compiled / "obs_global_sample.wx1", "obs_global_sample")
-        summary["obs_global"] = {
-            "path": str(obs_glb_pq),
-            "n_rows": int(len(glb_obs)),
-            "by_provider": {str(k): int(v) for k, v in glb_obs["provider"].value_counts().to_dict().items()} if len(glb_obs) else {},
+        summary["d1_global"] = build_era5_global_dataset(
+            root, start_year=start_year, end_year=end_year, fetch_cds_extra=True, force_recompile=force_recompile
+        )
+    if "d2_eu_lcc" in doms:
+        summary["d2_eu_lcc"] = build_era5_d2_eu_dataset(
+            root, start_year=start_year, end_year=end_year, force_recompile=force_recompile
+        )
+    if "lam_bnl_ns_de_2p5km" in doms:
+        summary["lam_bnl_ns_de_2p5km"] = build_era5_lam_dataset(
+            root, start_year=start_year, end_year=end_year, force_recompile=force_recompile
+        )
+
+    def _emit_obs_pq(parts: List[pd.DataFrame], pq_name: str, wx1_name: str, summary_key: str) -> None:
+        nonempty = [p for p in parts if len(p) > 0]
+        obs_df = pd.concat(nonempty, ignore_index=True) if nonempty else _empty_obs_df()
+        if len(obs_df) > 0:
+            obs_df = obs_df.drop_duplicates(subset=["epoch_s", "station_id", "var_type", "pressure_pa"], keep="first")
+            obs_df = obs_df.sort_values("epoch_s").reset_index(drop=True)
+        out_pq = compiled / pq_name
+        obs_df.to_parquet(out_pq, index=False)
+        _write_obs_sample_wx1(obs_df, compiled / wx1_name, summary_key)
+        summary[summary_key] = {
+            "path": str(out_pq),
+            "n_rows": int(len(obs_df)),
+            "by_provider": {str(k): int(v) for k, v in obs_df["provider"].value_counts().to_dict().items()} if len(obs_df) else {},
         }
 
+    if "d1_global" in doms:
+        _emit_obs_pq([df_igra_glb, df_cmems_eu_natl, df_metar_glb, df_knmi, df_dwd], "obs_global.parquet", "obs_global_sample.wx1", "obs_global")
+    if "d2_eu_lcc" in doms:
+        eu_metar = df_metar_glb[(df_metar_glb["lat"] >= 32.0) & (df_metar_glb["lat"] <= 68.0) & (df_metar_glb["lon"] >= -20.0) & (df_metar_glb["lon"] <= 36.0)] if len(df_metar_glb) else _empty_obs_df()
+        _emit_obs_pq([df_igra_eu, df_cmems_eu_natl, df_metar_lam, eu_metar, df_knmi, df_dwd], "obs_d2_eu.parquet", "obs_d2_eu_sample.wx1", "obs_d2_eu")
     if "lam_bnl_ns_de_2p5km" in doms:
-        summary["lam_bnl_ns_de_2p5km"] = build_era5_lam_dataset(root, wb2_years=obs_years, force_recompile=force_recompile)
-        lam_obs = pd.concat([df_knmi, df_dwd, df_cmems_lam, df_igra_lam, df_metar_lam], ignore_index=True)
-        lam_obs = lam_obs.sort_values("epoch_s").reset_index(drop=True)
-        obs_lam_pq = compiled / "obs_lam.parquet"
-        lam_obs.to_parquet(obs_lam_pq, index=False)
-        _write_obs_sample_wx1(lam_obs, compiled / "obs_lam_sample.wx1", "obs_lam_sample")
-        summary["obs_lam"] = {
-            "path": str(obs_lam_pq),
-            "n_rows": int(len(lam_obs)),
-            "by_provider": {str(k): int(v) for k, v in lam_obs["provider"].value_counts().to_dict().items()} if len(lam_obs) else {},
-        }
+        _emit_obs_pq([df_knmi, df_dwd, df_cmems_lam, df_igra_lam, df_metar_lam], "obs_lam.parquet", "obs_lam_sample.wx1", "obs_lam")
+
+    # Fit shared unified Train-only normalizer whenever 2+ domain Zarrs exist
+    if len(doms) >= 2:
+        state_batches, epoch_batches, sw_list, lsm_list = [], [], [], []
+        min_tr_end: Optional[int] = None
+        for fam in sorted(doms):
+            zp = compiled / f"{fam}.zarr"
+            sp = compiled / f"{fam}_split.json"
+            if zp.exists() and sp.is_file():
+                s_meta = json.loads(sp.read_text(encoding="utf-8"))
+                tr_end_ep = int(s_meta["train_end_epoch"])
+                min_tr_end = tr_end_ep if min_tr_end is None else min(min_tr_end, tr_end_ep)
+                grp = zarr.open_group(str(zp), mode="r")
+                eps = np.asarray(grp["epoch_s"][:], dtype=np.int64)
+                tr_idx = np.where(eps <= tr_end_ep)[0]
+                step = max(1, len(tr_idx) // 4_000)
+                sel = tr_idx[::step]
+                state_batches.append(np.asarray(grp["state"][sel], dtype=np.float32))
+                epoch_batches.append(eps[sel])
+                spec_f = build_analysis_domain_spec(fam, nz=65)
+                cos_w = np.maximum(np.cos(np.radians(spec_f.lat2d)), 0.01) if spec_f.is_spherical else np.ones_like(spec_f.lat2d)
+                sw_list.append(cos_w)
+                lsm_list.append(np.asarray(grp["lsm"][:], dtype=np.float32))
+        if state_batches and min_tr_end is not None:
+            uni_norm = PerLevelSINormalizer("unified").fit_multi(
+                state_batches,
+                epoch_batches,
+                allowed_max_train_ts=min_tr_end,
+                spatial_weights_list=sw_list,
+                lsm_list=lsm_list,
+            )
+            uni_norm_p = compiled / "unified_normalizer.json"
+            uni_norm.save_json(uni_norm_p)
+            summary["unified_normalizer"] = str(uni_norm_p)
 
     summary["cryosphere_radar_provenance"] = harvest_osisaf_and_radolan_provenance(raw_obs)
     manifest_p = compiled / "dataset_manifest.json"

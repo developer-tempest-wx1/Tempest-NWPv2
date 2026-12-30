@@ -23,6 +23,7 @@ import datetime
 import gzip
 import io
 import logging
+import math
 from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Tuple
@@ -39,9 +40,15 @@ CORIOLIS_ARGO_INDEX_URL = "https://data-argo.ifremer.fr/ar_index_global_prof.txt
 CORIOLIS_ARGO_GEO_BASE = "https://data-argo.ifremer.fr/geo"
 CMEMS_INSITU_DATASET_ID = "cmems_obs-ins_glo_phybgcwav_mynrt_na_irr"
 CMEMS_INSITU_DATASET_PART = "latest"
+CMEMS_OCEAN_MAX_LAG_HOURS = 96.0
+CMEMS_ATM_MAX_LAG_HOURS = 4.5
+_CMEMS_BOUNDS_RE = re.compile(
+    r"exceed the dataset coordinates\s*\[\s*([^\],]+?)\s*,\s*([^\]]+?)\s*\]"
+)
 DEFAULT_ARGO_DEPTHS_M = np.array([
     5.0, 15.0, 25.0, 40.0, 60.0, 80.0, 100.0, 130.0, 170.0, 220.0,
     280.0, 360.0, 460.0, 600.0, 800.0, 1050.0, 1300.0, 1550.0, 1800.0, 2000.0,
+    2500.0, 3000.0, 3800.0, 4600.0, 5500.0,
 ], dtype=np.float64)
 
 
@@ -340,14 +347,28 @@ def _interp_profile_nan(
     return np.where(target_depths <= max_z + 25.0, interp, np.nan)
 
 
+def _parse_cmems_time_bounds(exc: Exception) -> Optional[Tuple[datetime.datetime, datetime.datetime]]:
+    """Extract (ds_min, ds_max) UTC datetimes from Copernicus Marine CoordinatesOutOfDatasetBounds messages."""
+    m = _CMEMS_BOUNDS_RE.search(str(exc))
+    if not m:
+        return None
+    try:
+        t0 = datetime.datetime.fromisoformat(m.group(1).strip().replace("Z", "+00:00"))
+        t1 = datetime.datetime.fromisoformat(m.group(2).strip().replace("Z", "+00:00"))
+        return _to_utc_dt(t0), _to_utc_dt(t1)
+    except Exception:
+        return None
+
+
 def fetch_copernicus_marine_insitu(
     target_time_utc: Optional[datetime.datetime] = None,
     domain_bbox: Optional[Tuple[float, float, float, float]] = None,
     da_hours: float = 3.0,
     target_depths: Optional[np.ndarray] = None,
-    max_depth_m: float = 2000.0,
-) -> Tuple[List[dict], Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray], Dict[str, int]]:
-    """Fetch QC-verified surface marine & 3D ocean T(z)/S(z) obs from Copernicus Marine 013_030."""
+    max_depth_m: float = 6000.0,
+    ocean_max_lag_hours: float = CMEMS_OCEAN_MAX_LAG_HOURS,
+) -> Tuple[List[dict], Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray], Dict[str, int]]:
+    """Fetch QC-verified surface marine, ocean currents, MSL SSH & 3D deep ocean T/S/U/V profiles from CMEMS 013_030."""
     depths = np.asarray(DEFAULT_ARGO_DEPTHS_M if target_depths is None else target_depths, dtype=np.float64)
     n_z = len(depths)
     empty_profiles = (
@@ -355,8 +376,16 @@ def fetch_copernicus_marine_insitu(
         np.array([], dtype=np.float64),
         np.zeros((0, n_z), dtype=np.float64),
         np.zeros((0, n_z), dtype=np.float64),
+        np.zeros((0, n_z), dtype=np.float64),
+        np.zeros((0, n_z), dtype=np.float64),
     )
-    meta_counts = {"cmems_surface_platforms": 0, "cmems_ocean_profiles": 0}
+    meta_counts = {
+        "cmems_surface_platforms": 0,
+        "cmems_ocean_profiles": 0,
+        "cmems_ocean_currents": 0,
+        "cmems_ssh_obs": 0,
+        "cmems_ocean_only": 0,
+    }
 
     try:
         import copernicusmarine
@@ -367,7 +396,13 @@ def fetch_copernicus_marine_insitu(
 
     ref_dt = _to_utc_dt(target_time_utc) if target_time_utc is not None else datetime.datetime.now(datetime.timezone.utc)
     ref_ts = ref_dt.timestamp()
-    req_vars = ["TEMP", "PSAL", "ATMP", "ATMS", "DRYT", "DEWT", "WSPD", "WDIR"]
+    req_vars = [
+        "TEMP", "PSAL",
+        "EWCT", "NSCT", "HCSP", "HCDT",
+        "SLEV",
+        "ATMP", "ATMS", "DRYT", "DEWT", "RELH", "WSPD", "WDIR", "WSPE", "WSPN",
+    ]
+    ocean_vars = ["TEMP", "PSAL", "EWCT", "NSCT", "HCSP", "HCDT"]
 
     use_bbox = domain_bbox is not None and len(domain_bbox) == 4 and not _bbox_crosses_antimeridian(domain_bbox)
     bbox_kwargs: dict[str, Any] = {}
@@ -383,11 +418,11 @@ def fetch_copernicus_marine_insitu(
             "maximum_longitude": lon_max,
         }
 
-    def _query_window(dt_start: datetime.datetime, dt_end: datetime.datetime):
+    def _query_window(dt_start: datetime.datetime, dt_end: datetime.datetime, variables: Optional[List[str]] = None):
         return copernicusmarine.read_dataframe(
             dataset_id=CMEMS_INSITU_DATASET_ID,
             dataset_part=CMEMS_INSITU_DATASET_PART,
-            variables=req_vars,
+            variables=req_vars if variables is None else variables,
             minimum_depth=0.0,
             maximum_depth=float(max_depth_m),
             start_datetime=dt_start.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -396,19 +431,61 @@ def fetch_copernicus_marine_insitu(
             **bbox_kwargs,
         )
 
+    pre_h = max(2.0, min(float(da_hours), 4.0)) if use_bbox else 1.5
+    ocean_only = False
+
+    def _query_with_bounds_fallback(dt_start: datetime.datetime, dt_end: datetime.datetime):
+        nonlocal ocean_only
+        eff_end = min(dt_end, ref_dt) if target_time_utc is None else dt_end
+        if eff_end <= dt_start:
+            eff_end = dt_start + datetime.timedelta(minutes=30)
+        try:
+            return _query_window(dt_start, eff_end, req_vars)
+        except Exception as exc:
+            if type(exc).__name__ != "CoordinatesOutOfDatasetBounds":
+                raise
+            bounds = _parse_cmems_time_bounds(exc)
+            if bounds is None:
+                raise
+            ds_min, ds_max = bounds
+            if dt_start <= ds_max and eff_end > ds_max and ds_max >= ds_min:
+                clamped_end = ds_max
+                clamped_start = max(ds_min, min(dt_start, clamped_end - datetime.timedelta(hours=min(pre_h, 2.0))))
+                logger.info(
+                    "Copernicus Marine 013_030 clamping end_datetime to dataset bound %s (from %s)",
+                    clamped_end.strftime("%Y-%m-%dT%H:%MZ"),
+                    eff_end.strftime("%Y-%m-%dT%H:%MZ"),
+                )
+                ocean_only = False
+                return _query_window(clamped_start, clamped_end, req_vars)
+
+            lag_h = (ref_dt - ds_max).total_seconds() / 3600.0
+            if dt_start > ds_max and 0.0 <= lag_h <= float(ocean_max_lag_hours) and ds_max >= ds_min:
+                win_h = 6.0 if use_bbox else 4.0
+                oc_end = ds_max
+                oc_start = max(ds_min, oc_end - datetime.timedelta(hours=win_h))
+                ocean_only = True
+                logger.info(
+                    "Copernicus Marine 013_030 lags %.1fh (latest=%s <= %.0fh); fetching ocean-only TEMP/PSAL (SST + 3D profiles) and skipping stale atmospheric met.",
+                    lag_h,
+                    ds_max.strftime("%Y-%m-%dT%H:%MZ"),
+                    float(ocean_max_lag_hours),
+                )
+                return _query_window(oc_start, oc_end, ocean_vars)
+            raise
+
     df = None
     try:
         if use_bbox:
-            pre_h = max(2.0, min(float(da_hours), 4.0))
-            df = _query_window(ref_dt - datetime.timedelta(hours=pre_h), ref_dt + datetime.timedelta(hours=1.0))
-            if (df is None or len(df) == 0) and target_time_utc is None:
-                df = _query_window(ref_dt - datetime.timedelta(hours=6.0), ref_dt - datetime.timedelta(hours=2.0))
+            df = _query_with_bounds_fallback(ref_dt - datetime.timedelta(hours=pre_h), ref_dt + datetime.timedelta(hours=1.0))
+            if (df is None or len(df) == 0) and target_time_utc is None and not ocean_only:
+                df = _query_with_bounds_fallback(ref_dt - datetime.timedelta(hours=6.0), ref_dt - datetime.timedelta(hours=2.0))
         else:
-            df = _query_window(ref_dt - datetime.timedelta(hours=1.5), ref_dt + datetime.timedelta(hours=0.5))
-            if (df is None or len(df) < 50) and target_time_utc is None:
-                df = _query_window(ref_dt - datetime.timedelta(hours=4.5), ref_dt - datetime.timedelta(hours=1.5))
+            df = _query_with_bounds_fallback(ref_dt - datetime.timedelta(hours=1.5), ref_dt + datetime.timedelta(hours=0.5))
+            if (df is None or len(df) < 50) and target_time_utc is None and not ocean_only:
+                df = _query_with_bounds_fallback(ref_dt - datetime.timedelta(hours=4.5), ref_dt - datetime.timedelta(hours=1.5))
     except Exception as exc:
-        logger.warning("Copernicus Marine 013_030 query skipped (%s); falling back to NDBC/GDAC.", type(exc).__name__)
+        logger.warning("Copernicus Marine 013_030 query skipped (%s: %s); falling back to NDBC/GDAC.", type(exc).__name__, exc)
         return [], empty_profiles, meta_counts
 
     if df is None or len(df) == 0:
@@ -444,11 +521,16 @@ def fetch_copernicus_marine_insitu(
     work["pid_s"] = work["platform_id"].astype(str)
     work["ptype_s"] = work.get("platform_type", pd.Series("MO", index=work.index)).astype(str)
 
+    atm_max_age_s = max(float(da_hours), CMEMS_ATM_MAX_LAG_HOURS) * 3600.0
     buoys: List[dict] = []
     prof_lats: List[float] = []
     prof_lons: List[float] = []
     prof_temps: List[np.ndarray] = []
     prof_psals: List[np.ndarray] = []
+    prof_u_oces: List[np.ndarray] = []
+    prof_v_oces: List[np.ndarray] = []
+    n_cur_sfc = 0
+    n_ssh_sfc = 0
 
     for pid, grp in work.groupby("pid_s", sort=False):
         ptype = str(grp["ptype_s"].iloc[0])
@@ -473,46 +555,119 @@ def fetch_copernicus_marine_insitu(
             lat_sfc, lon_sfc = float(row_any["lat_f"]), float(row_any["lon_f"])
 
         pressure_pa = None
-        t_atm_list: List[float] = []
-        sub_pres = grp[
-            grp["var_s"].isin(["ATMS", "ATMP"]) & (grp["val_f"] >= 850.0) & (grp["val_f"] <= 1080.0)
-        ].copy()
-        if len(sub_pres) > 0:
-            sub_pres["is_atmp"] = (sub_pres["var_s"] != "ATMS").astype(int)
-            row_p = sub_pres.sort_values(["is_atmp", "dt_abs"]).iloc[0]
-            pressure_pa = float(row_p["val_f"]) * 100.0
-            t_atm_list.append(float(row_p["t_epoch"]))
-
         air_temp_k = None
-        sub_dryt = grp[(grp["var_s"] == "DRYT") & (grp["val_f"] >= -60.0) & (grp["val_f"] <= 55.0)]
-        if len(sub_dryt) > 0:
-            row_t = sub_dryt.sort_values("dt_abs").iloc[0]
-            air_temp_k = float(row_t["val_f"]) + 273.15
-            t_atm_list.append(float(row_t["t_epoch"]))
-
         dewpoint_k = None
-        sub_dewt = grp[(grp["var_s"] == "DEWT") & (grp["val_f"] >= -70.0) & (grp["val_f"] <= 40.0)]
-        if len(sub_dewt) > 0:
-            row_td = sub_dewt.sort_values("dt_abs").iloc[0]
-            dewpoint_k = float(row_td["val_f"]) + 273.15
-            if air_temp_k is not None:
-                dewpoint_k = min(dewpoint_k, air_temp_k + 0.5)
-            t_atm_list.append(float(row_td["t_epoch"]))
-
         wind_speed_ms = None
         wind_dir_deg = None
-        sub_ws = grp[(grp["var_s"] == "WSPD") & (grp["val_f"] >= 0.0) & (grp["val_f"] <= 75.0)]
-        sub_wd = grp[(grp["var_s"] == "WDIR") & (grp["val_f"] >= 0.0) & (grp["val_f"] <= 360.0)]
-        if len(sub_ws) > 0 and len(sub_wd) > 0:
-            row_ws = sub_ws.sort_values("dt_abs").iloc[0]
-            row_wd = sub_wd.sort_values("dt_abs").iloc[0]
-            if abs(float(row_ws["t_epoch"]) - float(row_wd["t_epoch"])) <= 1800.0:
-                wind_speed_ms = float(row_ws["val_f"])
-                wind_dir_deg = float(row_wd["val_f"])
-                t_atm_list.append(float(row_ws["t_epoch"]))
+        t_atm_list: List[float] = []
 
-        if any(v is not None for v in (sst_k, pressure_pa, air_temp_k, wind_speed_ms)):
-            t_sfc = t_atm_list[0] if t_atm_list else (t_sst if t_sst is not None else float(grp["t_epoch"].iloc[0]))
+        if not ocean_only:
+            grp_atm = grp[grp["dt_abs"] <= atm_max_age_s]
+            sub_pres = grp_atm[
+                grp_atm["var_s"].isin(["ATMS", "ATMP"]) & (grp_atm["val_f"] >= 850.0) & (grp_atm["val_f"] <= 1080.0)
+            ].copy()
+            if len(sub_pres) > 0:
+                sub_pres["is_atmp"] = (sub_pres["var_s"] != "ATMS").astype(int)
+                row_p = sub_pres.sort_values(["is_atmp", "dt_abs"]).iloc[0]
+                pressure_pa = float(row_p["val_f"]) * 100.0
+                t_atm_list.append(float(row_p["t_epoch"]))
+
+            sub_dryt = grp_atm[(grp_atm["var_s"] == "DRYT") & (grp_atm["val_f"] >= -60.0) & (grp_atm["val_f"] <= 55.0)]
+            if len(sub_dryt) > 0:
+                row_t = sub_dryt.sort_values("dt_abs").iloc[0]
+                air_temp_k = float(row_t["val_f"]) + 273.15
+                t_atm_list.append(float(row_t["t_epoch"]))
+
+            sub_dewt = grp_atm[(grp_atm["var_s"] == "DEWT") & (grp_atm["val_f"] >= -70.0) & (grp_atm["val_f"] <= 40.0)]
+            if len(sub_dewt) > 0:
+                row_td = sub_dewt.sort_values("dt_abs").iloc[0]
+                dewpoint_k = float(row_td["val_f"]) + 273.15
+                if air_temp_k is not None:
+                    dewpoint_k = min(dewpoint_k, air_temp_k + 0.5)
+                t_atm_list.append(float(row_td["t_epoch"]))
+            elif air_temp_k is not None:
+                sub_rh = grp_atm[(grp_atm["var_s"] == "RELH") & (grp_atm["val_f"] >= 1.0) & (grp_atm["val_f"] <= 100.5)]
+                if len(sub_rh) > 0:
+                    row_rh = sub_rh.sort_values("dt_abs").iloc[0]
+                    rh_pct = min(100.0, max(1.0, float(row_rh["val_f"])))
+                    t_c = air_temp_k - 273.15
+                    gamma = math.log(rh_pct / 100.0) + (17.67 * t_c) / (t_c + 243.5)
+                    td_c = (243.5 * gamma) / max(17.67 - gamma, 1e-3)
+                    dewpoint_k = min(td_c + 273.15, air_temp_k)
+                    t_atm_list.append(float(row_rh["t_epoch"]))
+
+            sub_ws = grp_atm[(grp_atm["var_s"] == "WSPD") & (grp_atm["val_f"] >= 0.0) & (grp_atm["val_f"] <= 75.0)]
+            sub_wd = grp_atm[(grp_atm["var_s"] == "WDIR") & (grp_atm["val_f"] >= 0.0) & (grp_atm["val_f"] <= 360.0)]
+            if len(sub_ws) > 0 and len(sub_wd) > 0:
+                row_ws = sub_ws.sort_values("dt_abs").iloc[0]
+                row_wd = sub_wd.sort_values("dt_abs").iloc[0]
+                if abs(float(row_ws["t_epoch"]) - float(row_wd["t_epoch"])) <= 1800.0:
+                    wind_speed_ms = float(row_ws["val_f"])
+                    wind_dir_deg = float(row_wd["val_f"])
+                    t_atm_list.append(float(row_ws["t_epoch"]))
+            else:
+                sub_we = grp_atm[(grp_atm["var_s"] == "WSPE") & (grp_atm["val_f"].abs() <= 75.0)]
+                sub_wn = grp_atm[(grp_atm["var_s"] == "WSPN") & (grp_atm["val_f"].abs() <= 75.0)]
+                if len(sub_we) > 0 and len(sub_wn) > 0:
+                    row_we = sub_we.sort_values("dt_abs").iloc[0]
+                    row_wn = sub_wn.sort_values("dt_abs").iloc[0]
+                    if abs(float(row_we["t_epoch"]) - float(row_wn["t_epoch"])) <= 1800.0:
+                        u_a, v_a = float(row_we["val_f"]), float(row_wn["val_f"])
+                        spd_a = math.hypot(u_a, v_a)
+                        if spd_a <= 75.0:
+                            wind_speed_ms = spd_a
+                            wind_dir_deg = (math.degrees(math.atan2(-u_a, -v_a)) + 360.0) % 360.0
+                            t_atm_list.append(float(row_we["t_epoch"]))
+
+        # --- Surface Ocean Currents (HF radars, ADCPs, moorings, drifters) ---
+        u_oce_ms = None
+        v_oce_ms = None
+        t_cur = None
+        sfc_mask = (grp["dep_f"].isna()) | ((grp["dep_f"] >= -1.0) & (grp["dep_f"] <= 15.0))
+        sub_ew = grp[(grp["var_s"] == "EWCT") & sfc_mask & (grp["val_f"].abs() <= 3.0)]
+        sub_ns = grp[(grp["var_s"] == "NSCT") & sfc_mask & (grp["val_f"].abs() <= 3.0)]
+        if len(sub_ew) > 0 and len(sub_ns) > 0:
+            row_ew = sub_ew.sort_values("dt_abs").iloc[0]
+            row_ns = sub_ns.sort_values("dt_abs").iloc[0]
+            if abs(float(row_ew["t_epoch"]) - float(row_ns["t_epoch"])) <= 1800.0:
+                u_oce_ms = float(row_ew["val_f"])
+                v_oce_ms = float(row_ns["val_f"])
+                t_cur = float(row_ew["t_epoch"])
+        else:
+            sub_hs = grp[(grp["var_s"] == "HCSP") & sfc_mask & (grp["val_f"] >= 0.0) & (grp["val_f"] <= 3.0)]
+            sub_hd = grp[(grp["var_s"] == "HCDT") & sfc_mask & (grp["val_f"] >= 0.0) & (grp["val_f"] <= 360.0)]
+            if len(sub_hs) > 0 and len(sub_hd) > 0:
+                row_hs = sub_hs.sort_values("dt_abs").iloc[0]
+                row_hd = sub_hd.sort_values("dt_abs").iloc[0]
+                if abs(float(row_hs["t_epoch"]) - float(row_hd["t_epoch"])) <= 1800.0:
+                    spd_c = float(row_hs["val_f"])
+                    ang_c = math.radians(float(row_hd["val_f"]))
+                    u_oce_ms = spd_c * math.sin(ang_c)
+                    v_oce_ms = spd_c * math.cos(ang_c)
+                    t_cur = float(row_hs["t_epoch"])
+        if u_oce_ms is not None:
+            n_cur_sfc += 1
+
+        # --- Fresh MSL-referenced Sea Surface Height (SLEV; reject chart-datum offsets |SLEV| > 2.5 m) ---
+        ssh_m = None
+        t_ssh = None
+        if not ocean_only:
+            sub_ssh = grp[
+                (grp["var_s"] == "SLEV")
+                & (grp["dt_abs"] <= 3.0 * 3600.0)
+                & (grp["val_f"].abs() <= 2.5)
+            ]
+            if len(sub_ssh) > 0:
+                row_ssh = sub_ssh.sort_values("dt_abs").iloc[0]
+                ssh_m = float(row_ssh["val_f"])
+                t_ssh = float(row_ssh["t_epoch"])
+                n_ssh_sfc += 1
+
+        if any(v is not None for v in (sst_k, pressure_pa, air_temp_k, wind_speed_ms, u_oce_ms, ssh_m)):
+            t_sfc = (
+                t_atm_list[0] if t_atm_list
+                else (t_ssh if t_ssh is not None else (t_sst if t_sst is not None else (t_cur if t_cur is not None else float(grp["t_epoch"].iloc[0]))))
+            )
             buoys.append(
                 {
                     "time_epoch": t_sfc,
@@ -527,10 +682,13 @@ def fetch_copernicus_marine_insitu(
                     "air_temp_k": air_temp_k,
                     "dewpoint_k": dewpoint_k,
                     "sst_k": sst_k,
+                    "u_oce_ms": u_oce_ms,
+                    "v_oce_ms": v_oce_ms,
+                    "ssh_m": ssh_m,
                 }
             )
 
-        # --- 3D Ocean Profile T(z), S(z) ---
+        # --- 3D Ocean Profile T(z), S(z), u_oce(z), v_oce(z) down to max_depth_m ---
         sub_tprof = grp[
             (grp["var_s"] == "TEMP")
             & grp["dep_f"].notna()
@@ -539,12 +697,37 @@ def fetch_copernicus_marine_insitu(
             & (grp["val_f"] >= -2.5)
             & (grp["val_f"] <= 40.0)
         ]
+        sub_ewprof = grp[
+            (grp["var_s"] == "EWCT")
+            & grp["dep_f"].notna()
+            & (grp["dep_f"] >= 0.0)
+            & (grp["dep_f"] <= float(max_depth_m))
+            & (grp["val_f"].abs() <= 3.0)
+        ]
+        sub_nsprof = grp[
+            (grp["var_s"] == "NSCT")
+            & grp["dep_f"].notna()
+            & (grp["dep_f"] >= 0.0)
+            & (grp["dep_f"] <= float(max_depth_m))
+            & (grp["val_f"].abs() <= 3.0)
+        ]
+
+        cast_row = None
+        t_interp = np.full(n_z, np.nan, dtype=np.float64)
+        s_interp = np.full(n_z, np.nan, dtype=np.float64)
+        u_interp = np.full(n_z, np.nan, dtype=np.float64)
+        v_interp = np.full(n_z, np.nan, dtype=np.float64)
+        has_ts_prof = False
+        has_uv_prof = False
+
         if len(sub_tprof) > 0:
-            cast_row = sub_tprof.sort_values("dt_abs").iloc[0]
-            cast_ts = float(cast_row["t_epoch"])
-            t_cast = sub_tprof[np.abs(sub_tprof["t_epoch"] - cast_ts) <= 1800.0]
+            c0 = sub_tprof.sort_values("dt_abs").iloc[0]
+            cts = float(c0["t_epoch"])
+            t_cast = sub_tprof[np.abs(sub_tprof["t_epoch"] - cts) <= 1800.0]
             n_uniq_z = t_cast["dep_f"].round(2).nunique()
             if n_uniq_z >= 2 or (n_uniq_z >= 1 and ptype in {"PF", "GL", "CT", "MO", "FB"}):
+                cast_row = c0
+                has_ts_prof = True
                 t_interp = _interp_profile_nan(
                     depths,
                     t_cast["dep_f"].to_numpy(dtype=np.float64),
@@ -557,7 +740,7 @@ def fetch_copernicus_marine_insitu(
                     & (grp["dep_f"] <= float(max_depth_m))
                     & (grp["val_f"] >= 2.0)
                     & (grp["val_f"] <= 42.0)
-                    & (np.abs(grp["t_epoch"] - cast_ts) <= 1800.0)
+                    & (np.abs(grp["t_epoch"] - cts) <= 1800.0)
                 ]
                 if len(sub_sprof) > 0:
                     s_interp = _interp_profile_nan(
@@ -565,29 +748,50 @@ def fetch_copernicus_marine_insitu(
                         sub_sprof["dep_f"].to_numpy(dtype=np.float64),
                         sub_sprof["val_f"].to_numpy(dtype=np.float64),
                     )
-                else:
-                    s_interp = np.full(n_z, np.nan, dtype=np.float64)
 
-                prof_lats.append(float(cast_row["lat_f"]))
-                prof_lons.append(float(cast_row["lon_f"]))
-                prof_temps.append(t_interp)
-                prof_psals.append(s_interp)
+        if len(sub_ewprof) > 0 and len(sub_nsprof) > 0:
+            ref_cur = cast_row if cast_row is not None else sub_ewprof.sort_values("dt_abs").iloc[0]
+            cur_ts = float(ref_cur["t_epoch"])
+            ew_cast = sub_ewprof[np.abs(sub_ewprof["t_epoch"] - cur_ts) <= 1800.0]
+            ns_cast = sub_nsprof[np.abs(sub_nsprof["t_epoch"] - cur_ts) <= 1800.0]
+            if ew_cast["dep_f"].round(2).nunique() >= 2 and ns_cast["dep_f"].round(2).nunique() >= 2:
+                u_interp = _interp_profile_nan(depths, ew_cast["dep_f"].to_numpy(dtype=np.float64), ew_cast["val_f"].to_numpy(dtype=np.float64))
+                v_interp = _interp_profile_nan(depths, ns_cast["dep_f"].to_numpy(dtype=np.float64), ns_cast["val_f"].to_numpy(dtype=np.float64))
+                if np.any(np.isfinite(u_interp)) and np.any(np.isfinite(v_interp)):
+                    has_uv_prof = True
+                    if cast_row is None:
+                        cast_row = ref_cur
+
+        if cast_row is not None and (has_ts_prof or has_uv_prof):
+            prof_lats.append(float(cast_row["lat_f"]))
+            prof_lons.append(float(cast_row["lon_f"]))
+            prof_temps.append(t_interp)
+            prof_psals.append(s_interp)
+            prof_u_oces.append(u_interp)
+            prof_v_oces.append(v_interp)
 
     meta_counts["cmems_surface_platforms"] = len(buoys)
     meta_counts["cmems_ocean_profiles"] = len(prof_lats)
+    meta_counts["cmems_ocean_currents"] = n_cur_sfc
+    meta_counts["cmems_ssh_obs"] = n_ssh_sfc
+    meta_counts["cmems_ocean_only"] = int(ocean_only)
     if prof_lats:
         ctd_tuple = (
             np.array(prof_lats, dtype=np.float64),
             np.array(prof_lons, dtype=np.float64),
             np.stack(prof_temps, axis=0),
             np.stack(prof_psals, axis=0),
+            np.stack(prof_u_oces, axis=0),
+            np.stack(prof_v_oces, axis=0),
         )
     else:
         ctd_tuple = empty_profiles
 
     logger.info(
-        "Copernicus Marine 013_030: %d surface platforms, %d 3D ocean profiles (qc in {1,2})",
+        "Copernicus Marine 013_030: %d surface platforms (%d currents, %d MSL SSH), %d 3D ocean profiles (qc in {1,2})",
         meta_counts["cmems_surface_platforms"],
+        n_cur_sfc,
+        n_ssh_sfc,
         meta_counts["cmems_ocean_profiles"],
     )
     return buoys, ctd_tuple, meta_counts
@@ -738,13 +942,19 @@ def save_marine_dataset_wx1(
         t_air = _arr("air_temp_k")
         td_air = _arr("dewpoint_k")
         t_obs = _arr("time_epoch")
+        u_oce = _arr("u_oce_ms")
+        v_oce = _arr("v_oce_ms")
+        ssh_arr = _arr("ssh_m")
         for suffix, arr, vp in [("temp", t_air, "temp"), ("dewp", td_air, "dewp"), ("u_wind", u_w, "u_wind"),
-                                ("v_wind", v_w, "v_wind"), ("time", t_obs, "time")]:
+                                ("v_wind", v_w, "v_wind"), ("u_oce", u_oce, "u_oce"), ("v_oce", v_oce, "v_oce"),
+                                ("ssh", ssh_arr, "ssh"), ("time", t_obs, "time")]:
             wx1.write_array(output_dir / f"marine_buoy_obs_{suffix}.wx1", arr, dataset_id=f"marine_buoy_{suffix}",
                             variable_path=vp, dimensions=["station_id"], profile="restart", codec="zstd_shuffle")
         paths["n_surface_buoys"] = n_sfc
         paths["n_buoy_pressure"] = int(np.isfinite(pressures).sum())
         paths["n_buoy_sst"] = int(np.isfinite(ssts).sum())
+        paths["n_buoy_u_oce"] = int(np.isfinite(u_oce).sum())
+        paths["n_buoy_ssh"] = int(np.isfinite(ssh_arr).sum())
 
         p_buoy = output_dir / "marine_buoy_obs.wx1"
         wx1.write_array(
@@ -793,8 +1003,13 @@ def save_marine_dataset_wx1(
     # 2. 3D Ocean Profiles (CMEMS 013_030 + Coriolis Argo CTD Soundings)
     depths_arr = np.asarray(DEFAULT_ARGO_DEPTHS_M if depths_m is None else depths_m, dtype=np.float64)
     n_z = len(depths_arr)
+    r_u_oce = np.zeros((0, n_z), dtype=np.float64)
+    r_v_oce = np.zeros((0, n_z), dtype=np.float64)
     if argo_ctd is not None and len(argo_ctd[0]) > 0:
-        r_lats, r_lons, r_temps, r_psals = argo_ctd
+        if len(argo_ctd) >= 6:
+            r_lats, r_lons, r_temps, r_psals, r_u_oce, r_v_oce = argo_ctd[:6]
+        else:
+            r_lats, r_lons, r_temps, r_psals = argo_ctd[:4]
     elif len(argo) > 0:
         r_lats, r_lons, r_temps, r_psals = fetch_real_argo_ctd_profiles(argo, depths_arr, max_download=50)
     else:
@@ -836,15 +1051,16 @@ def save_marine_dataset_wx1(
             profile="restart",
             codec="zstd_shuffle",
         )
-        wx1.write_array(
-            output_dir / "argo_ocean_depths.wx1",
-            depths_arr,
-            dataset_id="argo_depths",
-            variable_path="depth",
-            dimensions=["depth_level"],
-            profile="restart",
-            codec="zstd_shuffle",
-        )
+        for dp_name in ("argo_ocean_depths.wx1", "argo_ocean_profiles_depths.wx1"):
+            wx1.write_array(
+                output_dir / dp_name,
+                depths_arr,
+                dataset_id="argo_depths",
+                variable_path="depth",
+                dimensions=["depth_level"],
+                profile="restart",
+                codec="zstd_shuffle",
+            )
         if len(r_temps) > 0:
             wx1.write_array(
                 output_dir / "argo_ocean_profiles_temp.wx1",
@@ -868,6 +1084,29 @@ def save_marine_dataset_wx1(
             )
             paths["argo_temp"] = output_dir / "argo_ocean_profiles_temp.wx1"
             paths["argo_salinity"] = output_dir / "argo_ocean_profiles_salinity.wx1"
+        if len(r_u_oce) > 0 and len(r_v_oce) > 0 and (np.any(np.isfinite(r_u_oce)) or np.any(np.isfinite(r_v_oce))):
+            wx1.write_array(
+                output_dir / "argo_ocean_profiles_u_oce.wx1",
+                r_u_oce,
+                dataset_id="argo_float_u_oce_3d",
+                variable_path="u_oce",
+                dimensions=["float_id", "depth_level"],
+                profile="restart",
+                codec="zstd_shuffle",
+                attributes={"units": "m s-1", "standard_name": "eastward_sea_water_velocity"},
+            )
+            wx1.write_array(
+                output_dir / "argo_ocean_profiles_v_oce.wx1",
+                r_v_oce,
+                dataset_id="argo_float_v_oce_3d",
+                variable_path="v_oce",
+                dimensions=["float_id", "depth_level"],
+                profile="restart",
+                codec="zstd_shuffle",
+                attributes={"units": "m s-1", "standard_name": "northward_sea_water_velocity"},
+            )
+            paths["argo_u_oce"] = output_dir / "argo_ocean_profiles_u_oce.wx1"
+            paths["argo_v_oce"] = output_dir / "argo_ocean_profiles_v_oce.wx1"
 
         paths["argo_profiles"] = p_argo
         paths["n_argo_profiles_with_data"] = int(len(r_temps))
@@ -979,13 +1218,16 @@ def ingest_full_marine_observations(
         domain_bbox=domain_bbox,
         max_profiles=180,
     )
-    c_lats, c_lons, c_t, c_s = cmems_ctd
+    c_lats, c_lons, c_t, c_s, c_u, c_v = cmems_ctd
     a_lats, a_lons, a_t, a_s = argo_daily
 
     comb_lats = list(c_lats)
     comb_lons = list(c_lons)
     comb_t = [c_t[i] for i in range(len(c_lats))]
     comb_s = [c_s[i] for i in range(len(c_lats))]
+    comb_u = [c_u[i] for i in range(len(c_lats))]
+    comb_v = [c_v[i] for i in range(len(c_lats))]
+    nan_prof = np.full(len(depths_m), np.nan, dtype=np.float64)
     for j in range(len(a_lats)):
         la, lo = float(a_lats[j]), _norm_lon(float(a_lons[j]))
         if any(abs(la - cla) <= 0.05 and abs(lo - clo) <= 0.05 for cla, clo in zip(comb_lats, comb_lons)):
@@ -994,6 +1236,8 @@ def ingest_full_marine_observations(
         comb_lons.append(lo)
         comb_t.append(a_t[j])
         comb_s.append(a_s[j])
+        comb_u.append(nan_prof.copy())
+        comb_v.append(nan_prof.copy())
         if len(comb_lats) >= 350:
             break
 
@@ -1004,6 +1248,8 @@ def ingest_full_marine_observations(
             np.array(comb_lons, dtype=np.float64),
             np.stack(comb_t, axis=0),
             np.stack(comb_s, axis=0),
+            np.stack(comb_u, axis=0),
+            np.stack(comb_v, axis=0),
         )
     else:
         argo_inv = fetch_argo_profile_inventory(max_profiles=350)
@@ -1020,6 +1266,9 @@ def ingest_full_marine_observations(
     )
     paths["cmems_surface_platforms"] = int(cmems_counts.get("cmems_surface_platforms", 0))
     paths["cmems_ocean_profiles"] = int(cmems_counts.get("cmems_ocean_profiles", 0))
+    paths["cmems_ocean_currents"] = int(cmems_counts.get("cmems_ocean_currents", 0))
+    paths["cmems_ssh_obs"] = int(cmems_counts.get("cmems_ssh_obs", 0))
+    paths["cmems_ocean_only"] = int(cmems_counts.get("cmems_ocean_only", 0))
     paths["coriolis_argo_profiles"] = int(len(a_lats))
     return paths
 

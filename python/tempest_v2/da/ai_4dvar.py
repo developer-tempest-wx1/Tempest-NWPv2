@@ -302,11 +302,12 @@ def build_ai_4dvar_model(
             self.periodic_lon = bool(periodic_lon)
             self.conv = nn.Conv2d(in_ch, out_ch, kernel_size, padding=0, bias=bias)
 
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
+        def forward(self, x: torch.Tensor, periodic_lon: Optional[bool] = None) -> torch.Tensor:
             if self.pad == 0:
                 return self.conv(x)
             p = self.pad
-            if self.periodic_lon:
+            use_per = self.periodic_lon if periodic_lon is None else bool(periodic_lon)
+            if use_per:
                 x = F.pad(x, (p, p, 0, 0), mode="circular")
                 x = F.pad(x, (0, 0, p, p), mode="replicate")
             else:
@@ -332,12 +333,17 @@ def build_ai_4dvar_model(
             )
             self.gamma = nn.Parameter(torch.full((1, dim, 1, 1), 0.2))
 
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            h = self.conv1(x)
+        def forward(self, x: torch.Tensor, periodic_lon: Optional[bool] = None) -> torch.Tensor:
+            h = self.conv1(x, periodic_lon=periodic_lon)
             h = self.norm(h)
             h = self.pw2(self.act(self.pw1(h)))
             h = h * self.se(h)
             return x + self.gamma * h
+
+    def _run_blocks(blocks: nn.ModuleList, x: torch.Tensor, periodic_lon: Optional[bool]) -> torch.Tensor:
+        for blk in blocks:
+            x = blk(x, periodic_lon=periodic_lon)
+        return x
 
     class FlowDependentPriorUNet(nn.Module):
         """3-scale flow-dependent background error covariance / prior operator Phi(dx; x_b, dx_b/dt, static)."""
@@ -348,32 +354,37 @@ def build_ai_4dvar_model(
             c1, c2, c3 = base, (base * 3) // 2, base * 2
 
             self.stem = _PadConv2d(in_tot, c1, 3, periodic_lon=periodic_lon)
-            self.enc1 = nn.Sequential(_ConvNeXtSEBlock(c1, periodic_lon), _ConvNeXtSEBlock(c1, periodic_lon))
+            self.enc1 = nn.ModuleList([_ConvNeXtSEBlock(c1, periodic_lon), _ConvNeXtSEBlock(c1, periodic_lon)])
 
             self.down1 = nn.Conv2d(c1, c2, 2, stride=2)
-            self.enc2 = nn.Sequential(_ConvNeXtSEBlock(c2, periodic_lon), _ConvNeXtSEBlock(c2, periodic_lon))
+            self.enc2 = nn.ModuleList([_ConvNeXtSEBlock(c2, periodic_lon), _ConvNeXtSEBlock(c2, periodic_lon)])
 
             self.down2 = nn.Conv2d(c2, c3, 2, stride=2)
-            self.bot = nn.Sequential(_ConvNeXtSEBlock(c3, periodic_lon), _ConvNeXtSEBlock(c3, periodic_lon))
+            self.bot = nn.ModuleList([_ConvNeXtSEBlock(c3, periodic_lon), _ConvNeXtSEBlock(c3, periodic_lon)])
 
             self.up2 = nn.Conv2d(c3 + c2, c2, 1)
-            self.dec2 = nn.Sequential(_ConvNeXtSEBlock(c2, periodic_lon), _ConvNeXtSEBlock(c2, periodic_lon))
+            self.dec2 = nn.ModuleList([_ConvNeXtSEBlock(c2, periodic_lon), _ConvNeXtSEBlock(c2, periodic_lon)])
 
             self.up1 = nn.Conv2d(c2 + c1, c1, 1)
-            self.dec1 = nn.Sequential(_ConvNeXtSEBlock(c1, periodic_lon), _ConvNeXtSEBlock(c1, periodic_lon))
+            self.dec1 = nn.ModuleList([_ConvNeXtSEBlock(c1, periodic_lon), _ConvNeXtSEBlock(c1, periodic_lon)])
             self.head = _PadConv2d(c1, state_ch, 3, periodic_lon=periodic_lon)
 
-        def forward(self, dx: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
-            h1 = self.enc1(self.stem(torch.cat([dx, cond], dim=1)))
-            h2 = self.enc2(self.down1(h1))
-            hb = self.bot(self.down2(h2))
+        def forward(
+            self,
+            dx: torch.Tensor,
+            cond: torch.Tensor,
+            periodic_lon: Optional[bool] = None,
+        ) -> torch.Tensor:
+            h1 = _run_blocks(self.enc1, self.stem(torch.cat([dx, cond], dim=1), periodic_lon=periodic_lon), periodic_lon)
+            h2 = _run_blocks(self.enc2, self.down1(h1), periodic_lon)
+            hb = _run_blocks(self.bot, self.down2(h2), periodic_lon)
 
             u2 = F.interpolate(hb, size=h2.shape[-2:], mode="bilinear", align_corners=False)
-            d2 = self.dec2(self.up2(torch.cat([u2, h2], dim=1)))
+            d2 = _run_blocks(self.dec2, self.up2(torch.cat([u2, h2], dim=1)), periodic_lon)
 
             u1 = F.interpolate(d2, size=h1.shape[-2:], mode="bilinear", align_corners=False)
-            d1 = self.dec1(self.up1(torch.cat([u1, h1], dim=1)))
-            return self.head(d1)
+            d1 = _run_blocks(self.dec1, self.up1(torch.cat([u1, h1], dim=1)), periodic_lon)
+            return self.head(d1, periodic_lon=periodic_lon)
 
     class _ConvGRUGradStep(nn.Module):
         def __init__(self, state_ch: int, static_ch: int, hid_ch: int, periodic_lon: bool):
@@ -391,12 +402,17 @@ def build_ai_4dvar_model(
             obs_dens: torch.Tensor,
             static: torch.Tensor,
             h_prev: torch.Tensor,
+            periodic_lon: Optional[bool] = None,
         ) -> Tuple[torch.Tensor, torch.Tensor]:
-            x_in = F.gelu(self.in_proj(torch.cat([g_o, g_b, obs_dens, static], dim=1)))
-            z, r = torch.chunk(torch.sigmoid(self.conv_zr(torch.cat([x_in, h_prev], dim=1))), 2, dim=1)
-            h_tilde = torch.tanh(self.conv_h(torch.cat([x_in, r * h_prev], dim=1)))
+            x_in = F.gelu(self.in_proj(torch.cat([g_o, g_b, obs_dens, static], dim=1), periodic_lon=periodic_lon))
+            z, r = torch.chunk(
+                torch.sigmoid(self.conv_zr(torch.cat([x_in, h_prev], dim=1), periodic_lon=periodic_lon)),
+                2,
+                dim=1,
+            )
+            h_tilde = torch.tanh(self.conv_h(torch.cat([x_in, r * h_prev], dim=1), periodic_lon=periodic_lon))
             h_new = (1.0 - z) * h_prev + z * h_tilde
-            delta = self.step_out(h_new)
+            delta = self.step_out(h_new, periodic_lon=periodic_lon)
             return delta, h_new
 
     class AI4DVarSolver(nn.Module):
@@ -435,6 +451,7 @@ def build_ai_4dvar_model(
             obs_dens: torch.Tensor,
             static: torch.Tensor,
             step_idx: int,
+            periodic_lon: Optional[bool] = None,
         ) -> Tuple[torch.Tensor, torch.Tensor]:
             # 1. Observation-space Huber-VarQC variational gradient across 3 time slots
             dx_3 = dx.unsqueeze(1).expand(-1, 3, -1, -1, -1)
@@ -445,10 +462,10 @@ def build_ai_4dvar_model(
             g_o_agg = self.obs_time_mix(g_o_4d.reshape(b_sz, t_w * c_s, h_dim, w_dim))
 
             # 2. Flow-dependent 4D prior gradient g_b = dx - Phi_theta(dx; x_b, dx_b/dt, static)
-            g_b = dx - self.prior_unet(dx, cond)
+            g_b = dx - self.prior_unet(dx, cond, periodic_lon=periodic_lon)
 
             # 3. Preconditioned ConvGRU gradient step
-            delta, h_new = self.grad_step(g_o_agg, g_b, obs_dens, static, h_state)
+            delta, h_new = self.grad_step(g_o_agg, g_b, obs_dens, static, h_state, periodic_lon=periodic_lon)
             alpha = F.softplus(self.raw_step_scale[step_idx])
             dx_new = torch.clamp(dx + alpha * delta, -8.0, 8.0)
             return dx_new, h_new
@@ -459,6 +476,7 @@ def build_ai_4dvar_model(
             innov_4d: torch.Tensor,     # (B, 3, C_STATE, H, W)
             prec_4d: torch.Tensor,      # (B, 3, C_STATE, H, W)
             static: torch.Tensor,       # (B, C_STATIC, H, W)
+            periodic_lon: Optional[bool] = None,
         ) -> torch.Tensor:
             b_sz, t_w, c_s, h_dim, w_dim = bg_norm_4d.shape
             bg_t0 = bg_norm_4d[:, 1]
@@ -470,6 +488,7 @@ def build_ai_4dvar_model(
 
             dx = torch.zeros_like(bg_t0)
             h_state = torch.zeros(b_sz, self.base_ch, h_dim, w_dim, device=bg_t0.device, dtype=bg_t0.dtype)
+            use_per = self.is_periodic_lon if periodic_lon is None else bool(periodic_lon)
 
             use_ckpt = self.grad_checkpoint and self.training and torch.is_grad_enabled()
             for k in range(self.n_iters):
@@ -484,10 +503,11 @@ def build_ai_4dvar_model(
                         obs_dens,
                         static,
                         k,
+                        use_per,
                         use_reentrant=False,
                     )
                 else:
-                    dx, h_state = self._one_iter(dx, h_state, cond, innov_4d, prec_4d, obs_dens, static, k)
+                    dx, h_state = self._one_iter(dx, h_state, cond, innov_4d, prec_4d, obs_dens, static, k, use_per)
 
             # Structural zero-observation identity gate: zero observations -> exact zero increment
             has_obs = (prec_4d.sum(dim=(1, 2, 3, 4), keepdim=False) > 0.0).to(dx.dtype).view(b_sz, 1, 1, 1)

@@ -398,3 +398,138 @@ def test_rtx3060_training_bf16_ckpt_earlystop_and_vram_smoke(tmp_path: Path):
     )
     assert res_d.converged is True and np.all(ana_d["qv"] >= 1e-8) and "sst_bulk" in sf_out_d
     assert iau_d is not None and np.all(np.isfinite(iau_d["theta_p"]))
+
+
+def test_unified_multidomain_model_and_dynamic_spec():
+    import torch
+    from tempest_v2.da.ai_4dvar import build_ai_4dvar_model
+    from tempest_v2.da.ai_normalizer import C_STATIC_UNIFIED, build_dynamic_analysis_spec, build_static_conditioning
+
+    model = build_ai_4dvar_model(
+        state_channels=C_STATE, static_channels=C_STATIC_UNIFIED, base_ch=16, n_iters=2, is_periodic_lon=False, grad_checkpoint=False
+    )
+    # Same single model handles 32x64 periodic global AND 64x64 non-periodic LAM dynamically
+    bg_g = torch.randn(1, 3, C_STATE, 32, 64)
+    in_g = torch.randn(1, 3, C_STATE, 32, 64)
+    pr_g = torch.ones(1, 3, C_STATE, 32, 64)
+    st_g = torch.randn(1, C_STATIC_UNIFIED, 32, 64)
+    out_g = model(bg_g, in_g, pr_g, st_g, periodic_lon=True)
+    assert out_g.shape == (1, C_STATE, 32, 64) and torch.all(torch.isfinite(out_g))
+
+    bg_l = torch.randn(1, 3, C_STATE, 64, 64)
+    in_l = torch.randn(1, 3, C_STATE, 64, 64)
+    pr_l = torch.ones(1, 3, C_STATE, 64, 64)
+    st_l = torch.randn(1, C_STATIC_UNIFIED, 64, 64)
+    out_l = model(bg_l, in_l, pr_l, st_l, periodic_lon=False)
+    assert out_l.shape == (1, C_STATE, 64, 64) and torch.all(torch.isfinite(out_l))
+
+    # Dynamic coarse spec + 7-ch static conditioning for sub-km LAM 50m and D2 Europe
+    spec_50m = get_domain_spec("lam_brabant_biesbosch_50m", nz=12)
+    c_50m = build_dynamic_analysis_spec(spec_50m)
+    assert c_50m.ny == 64 and c_50m.nx == 64 and not c_50m.is_periodic_lon
+    st7_50m = build_static_conditioning(c_50m, np.zeros((64, 64)), np.ones((64, 64)), unified=True)
+    assert st7_50m.shape == (C_STATIC_UNIFIED, 64, 64)
+    assert float(st7_50m[4].mean()) < -0.5  # sub-10km log_dx_norm is negative
+
+    # Multi-domain normalizer blocks leakage beyond allowed_max_train_ts
+    t0 = int(datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc).timestamp())
+    ep_ok = np.array([t0 + 86_400 * k for k in range(5)], dtype=np.int64)
+    ep_bad = np.array([t0 + 86_400 * 100], dtype=np.int64)
+    s_g = _make_sample_si_states(5, 8, 8)
+    s_l = _make_sample_si_states(1, 8, 8)
+    norm_u = PerLevelSINormalizer("unified").fit_multi([s_g, s_l], [ep_ok, ep_ok[:1]], allowed_max_train_ts=int(ep_ok.max()))
+    assert norm_u.domain_family == "unified" and norm_u.n_train_samples == 6
+    with pytest.raises(ValueError):
+        PerLevelSINormalizer("unified").fit_multi([s_g, s_l], [ep_ok, ep_bad], allowed_max_train_ts=int(ep_ok.max()))
+
+
+def test_unified_rtx3060_training_and_multidomain_dispatch(tmp_path: Path):
+    import torch
+    import zarr
+    from tempest_v2.da.ai_4dvar import load_ai_da_checkpoint
+    from tempest_v2.da.ai_normalizer import C_STATIC_UNIFIED, build_static_conditioning
+    from tempest_v2.da.ai_train import load_compiled_archive, train_unified_ai_4dvar_stage, train_unified_ai_qc_stage
+
+    assert torch.cuda.is_available(), "RTX 3060 CUDA device required"
+    data_root = tmp_path / "ai_da_data_uni"
+    compiled = data_root / "compiled"
+    ckpt_root = tmp_path / "ai_da_ckpts_uni"
+    compiled.mkdir(parents=True)
+
+    t_start = datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc)
+    t_list = [t_start + datetime.timedelta(hours=6 * k) for k in range(120)]
+    for mo_dt in (
+        datetime.datetime(2021, 1, 20, tzinfo=datetime.timezone.utc),
+        datetime.datetime(2021, 4, 15, tzinfo=datetime.timezone.utc),
+        datetime.datetime(2021, 7, 15, tzinfo=datetime.timezone.utc),
+        datetime.datetime(2021, 10, 15, tzinfo=datetime.timezone.utc),
+        datetime.datetime(2022, 1, 20, tzinfo=datetime.timezone.utc),
+    ):
+        for k in range(16):
+            t_list.append(mo_dt + datetime.timedelta(hours=6 * k))
+    t_te = datetime.datetime(2022, 2, 20, tzinfo=datetime.timezone.utc)
+    t_list.extend([t_te + datetime.timedelta(hours=6 * k) for k in range(24)])
+    epochs = np.array([int(d.timestamp()) for d in t_list], dtype=np.int64)
+
+    split = build_chronological_splits(
+        epochs, min_buffer_days=14, min_val_days=365, train_end_utc="2020-03-01T18:00:00Z", val_end_utc="2022-01-30T18:00:00Z"
+    )
+    archives = []
+    for fam, pq_name in (("d1_global", "obs_global.parquet"), ("lam_bnl_ns_de_2p5km", "obs_lam.parquet")):
+        spec = build_analysis_domain_spec(fam, nz=65)
+        states = _make_sample_si_states(len(epochs), spec.ny, spec.nx, seed=(12 if fam == "d1_global" else 34))
+        hs_z = np.zeros((spec.ny, spec.nx), dtype=np.float32)
+        lsm_z = np.full((spec.ny, spec.nx), 0.5, dtype=np.float32)
+        st7 = build_static_conditioning(spec, hs_z, lsm_z, unified=True)
+        grp = zarr.open_group(str(compiled / f"{fam}.zarr"), mode="w")
+        grp.create_array("state", shape=states.shape, chunks=(4, C_STATE, spec.ny, spec.nx), dtype="float32")[:] = states
+        grp.create_array("epoch_s", shape=epochs.shape, chunks=epochs.shape, dtype="int64")[:] = epochs
+        grp.create_array("static", shape=st7.shape, dtype="float32")[:] = st7
+        grp.create_array("hs_m", shape=(spec.ny, spec.nx), dtype="float32")[:] = hs_z
+        grp.create_array("lsm", shape=(spec.ny, spec.nx), dtype="float32")[:] = lsm_z
+        norm = PerLevelSINormalizer(fam).fit(states[split.train_idx], epochs[split.train_idx], allowed_max_train_ts=split.train_end_epoch)
+        norm.save_json(compiled / f"{fam}_normalizer.json")
+        (compiled / f"{fam}_split.json").write_text(json.dumps(split.to_metadata(), indent=2), encoding="utf-8")
+
+        c_lat, c_lon = float(spec.lat2d[spec.ny // 2, spec.nx // 2]), float(spec.lon2d[spec.ny // 2, spec.nx // 2])
+        obs_rows = []
+        for ep in epochs:
+            for s_i in range(4):
+                obs_rows.append({
+                    "epoch_s": int(ep), "lat": c_lat + 0.1 * s_i, "lon": c_lon + 0.1 * s_i, "elev_m": 10.0, "pressure_pa": np.nan,
+                    "var_type": "t2m", "value": 285.0 + 0.3 * s_i, "sigma_obs": 1.2, "provider": "knmi",
+                    "station_id": f"{fam}_st_{s_i}", "provider_qc": 1, "station_split": ("withheld_verify" if s_i == 2 else "assimilate"),
+                })
+        pd.DataFrame(obs_rows).to_parquet(compiled / pq_name, index=False)
+        archives.append(load_compiled_archive(fam, data_root, use_memmap=False))
+
+    _, qc_met = train_unified_ai_qc_stage(
+        archives, ckpt_root, epochs=3, batch_size=64, max_train_ts_per_dom=20, max_val_ts_per_dom=10, mirror_to_default=False
+    )
+    assert math.isfinite(qc_met["best_val_loss"])
+    da_m, da_met = train_unified_ai_4dvar_stage(
+        archives, ckpt_root, epochs=2, batch_size=2, grad_accum_steps=2, base_ch=16, n_iters=2, num_workers=0, smoke_test=True
+    )
+    assert math.isfinite(da_met["best_val_loss"]) and da_met["peak_vram_mb"] < 4096.0
+    uni_ckpt = ckpt_root / "unified" / "ai_4dvar_best.pt"
+    assert uni_ckpt.is_file() and uni_ckpt.with_suffix(".sha256").is_file()
+    loaded_m, _, loaded_qc, _ = load_ai_da_checkpoint(uni_ckpt, device="cpu")
+    assert loaded_m.static_channels == C_STATIC_UNIFIED and loaded_qc is not None
+
+    # One single unified checkpoint dispatches on Global D1, LAM 2.5km, AND sub-km LAM 50m!
+    for dom_name in ("d1_global", "lam_bnl_ns_de_2p5km", "lam_brabant_biesbosch_50m"):
+        spec_t = build_analysis_domain_spec("d1_global", nz=12) if dom_name == "d1_global" else get_domain_spec(dom_name, nz=12)
+        if spec_t.ny > 64:
+            from dataclasses import replace
+            spec_t = replace(spec_t, ny=32, nx=32, x_m=spec_t.x_m[:32], y_m=spec_t.y_m[:32],
+                             lat2d=spec_t.lat2d[:32, :32], lon2d=spec_t.lon2d[:32, :32],
+                             map_factor=spec_t.map_factor[:32, :32], coriolis_f=spec_t.coriolis_f[:32, :32])
+        hs_t, lsm_t, st_t, sf_t = _make_synthetic_domain_state(spec_t)
+        la_t, lo_t = float(spec_t.lat2d[spec_t.ny // 2, spec_t.nx // 2]), float(spec_t.lon2d[spec_t.ny // 2, spec_t.nx // 2])
+        ana_u, sf_u, iau_u, res_u = run_domain_3dvar(
+            spec_t, st_t, sf_t, hs_t, lsm_t,
+            [VarObservation("t_u", "t2m", la_t, lo_t, 5.0, None, 286.5, 1.2, 0.0, True, meta={"value_qc": 1})],
+            da_engine="ai_4dvar", enable_ai_qc=True, ai_da_checkpoint=uni_ckpt, ai_da_device="cuda",
+        )
+        assert res_u.converged is True and np.all(ana_u["qv"] >= 1e-8) and "sst_bulk" in sf_u
+        assert iau_u is not None and np.all(np.isfinite(iau_u["theta_p"]))

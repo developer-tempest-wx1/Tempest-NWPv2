@@ -18,6 +18,7 @@ import json
 import logging
 import math
 from pathlib import Path
+import shutil
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -37,13 +38,16 @@ from tempest_v2.da.ai_4dvar import (
 from tempest_v2.da.ai_normalizer import (
     AI_PLEV_PA,
     C_STATIC,
+    C_STATIC_UNIFIED,
     C_STATE,
     ChronologicalSplitSpec,
     PerLevelSINormalizer,
     VAR2D_IDX,
     VAR3D_SLICES,
+    _build_coarse_projected_spec,
     build_analysis_domain_spec,
     build_chronological_splits,
+    build_static_conditioning,
     doy_basis_from_epochs,
     resolve_domain_family,
     verify_zero_leakage,
@@ -163,13 +167,14 @@ def maybe_compile_model(
 
 @dataclass
 class CompiledArchive:
-    """In-memory / mmap handle to compiled multi-year Zarr + leak-free splits + Train normalizer."""
+    """In-memory / chunk-backed handle to compiled multi-year Zarr + leak-free splits + Train normalizer."""
 
     domain_family: str
     spec: DomainSpec
-    states: np.ndarray        # memmap (T, 66, H, W) float32
+    states: Any               # (T, 66, H, W) float32 memmap or Zarr accessor
     epochs_s: np.ndarray      # (T,) int64
     static_4: np.ndarray      # (4, H, W) float32
+    static_7: np.ndarray      # (7, H, W) float32
     hs_m: np.ndarray          # (H, W) float32
     lsm: np.ndarray           # (H, W) float32
     normalizer: PerLevelSINormalizer
@@ -179,27 +184,90 @@ class CompiledArchive:
     diurnal_delta: np.ndarray  # (4, 66, H, W) float32 fitted ONLY on Train!
 
 
-def _ensure_state_memmap(zarr_path: Path) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+class _ZarrStateAccessor:
+    """Read-only chunk-cached Zarr state wrapper supporting integer and fancy-array indexing without disk duplication."""
+
+    def __init__(self, zarr_path: Path):
+        self._zarr_path = str(zarr_path)
+        self._arr = zarr.open_group(self._zarr_path, mode="r")["state"]
+        self.shape = tuple(self._arr.shape)
+        self.dtype = np.dtype(np.float32)
+
+    def __getstate__(self):
+        return {"zarr_path": self._zarr_path}
+
+    def __setstate__(self, st):
+        self._zarr_path = st["zarr_path"]
+        self._arr = zarr.open_group(self._zarr_path, mode="r")["state"]
+        self.shape = tuple(self._arr.shape)
+        self.dtype = np.dtype(np.float32)
+
+    def __getitem__(self, item):
+        if isinstance(item, (int, np.integer)):
+            return np.asarray(self._arr[int(item)], dtype=np.float32)
+        if isinstance(item, np.ndarray):
+            # Zarr v3 basic/orthogonal/point indexing cleanly via list of ints or step slice
+            idx_list = [int(i) for i in item]
+            out = np.empty((len(idx_list),) + self.shape[1:], dtype=np.float32)
+            for k, i in enumerate(idx_list):
+                out[k] = np.asarray(self._arr[i], dtype=np.float32)
+            return out
+        return np.asarray(self._arr[item], dtype=np.float32)
+
+
+def _ensure_state_memmap(
+    zarr_path: Path,
+    *,
+    use_memmap: Optional[bool] = None,
+) -> Tuple[Any, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     grp = zarr.open_group(str(zarr_path), mode="r")
     st_z = grp["state"]
     t_len, c_len, ny, nx = st_z.shape
     mmap_path = zarr_path.with_suffix(".state_f32.mmap")
     meta_path = zarr_path.with_suffix(".state_f32.json")
     expected_bytes = t_len * c_len * ny * nx * 4
-    if not (mmap_path.is_file() and mmap_path.stat().st_size == expected_bytes and meta_path.is_file()):
-        logger.info("Materializing fast float32 memmap %s (%d x %d x %d x %d)...", mmap_path.name, t_len, c_len, ny, nx)
-        mm = np.memmap(mmap_path, dtype=np.float32, mode="w+", shape=(t_len, c_len, ny, nx))
-        for t0 in range(0, t_len, 256):
-            mm[t0 : t0 + 256] = np.asarray(st_z[t0 : t0 + 256], dtype=np.float32)
-        mm.flush()
-        del mm
-        meta_path.write_text(json.dumps({"shape": [t_len, c_len, ny, nx]}), encoding="utf-8")
-    states = np.memmap(mmap_path, dtype=np.float32, mode="r", shape=(t_len, c_len, ny, nx))
+
+    has_existing = mmap_path.is_file() and mmap_path.stat().st_size == expected_bytes and meta_path.is_file()
+    if use_memmap is False:
+        create_mmap = False
+    elif has_existing:
+        create_mmap = True
+    elif use_memmap is True:
+        create_mmap = True
+    else:
+        # Never duplicate huge uncompressed .state_f32.mmap on /mnt/* or tight mounts
+        free_b = shutil.disk_usage(zarr_path.parent).free
+        is_mnt = str(zarr_path.resolve()).startswith("/mnt/")
+        create_mmap = (not is_mnt) and (free_b >= 3 * expected_bytes) and (expected_bytes <= 10_000_000_000)
+
+    if create_mmap:
+        if not has_existing:
+            logger.info("Materializing fast float32 memmap %s (%d x %d x %d x %d)...", mmap_path.name, t_len, c_len, ny, nx)
+            mm = np.memmap(mmap_path, dtype=np.float32, mode="w+", shape=(t_len, c_len, ny, nx))
+            for t0 in range(0, t_len, 256):
+                mm[t0 : t0 + 256] = np.asarray(st_z[t0 : t0 + 256], dtype=np.float32)
+            mm.flush()
+            del mm
+            meta_path.write_text(json.dumps({"shape": [t_len, c_len, ny, nx]}), encoding="utf-8")
+        states: Any = np.memmap(mmap_path, dtype=np.float32, mode="r", shape=(t_len, c_len, ny, nx))
+    else:
+        logger.info("Using direct chunk-cached Zarr reader for %s (%d x %d x %d x %d)...", zarr_path.name, t_len, c_len, ny, nx)
+        states = _ZarrStateAccessor(zarr_path)
+
     epochs_s = np.asarray(grp["epoch_s"][:], dtype=np.int64)
-    static_4 = np.asarray(grp["static"][:], dtype=np.float32)
+    static_raw = np.asarray(grp["static"][:], dtype=np.float32)
+    static_4 = static_raw[:C_STATIC].astype(np.float32)
     hs_m = np.asarray(grp["hs_m"][:], dtype=np.float32)
     lsm = np.asarray(grp["lsm"][:], dtype=np.float32)
-    return states, epochs_s, static_4, hs_m, lsm
+    return states, epochs_s, static_4, static_raw, hs_m, lsm
+
+
+def _obs_parquet_name_for_family(fam: str) -> str:
+    if fam == "lam_bnl_ns_de_2p5km":
+        return "obs_lam.parquet"
+    if fam == "d2_eu_lcc":
+        return "obs_d2_eu.parquet"
+    return "obs_global.parquet"
 
 
 def load_compiled_archive(
@@ -207,6 +275,8 @@ def load_compiled_archive(
     data_root: Path | str,
     *,
     obs_parquet_path: Optional[Path | str] = None,
+    normalizer_override: Optional[PerLevelSINormalizer] = None,
+    use_memmap: Optional[bool] = None,
 ) -> CompiledArchive:
     """Load compiled dataset, verify strict chronological zero leakage, and pre-index observations."""
     fam = resolve_domain_family(domain_family)
@@ -215,12 +285,12 @@ def load_compiled_archive(
     norm_p = root / f"{fam}_normalizer.json"
     split_p = root / f"{fam}_split.json"
     if obs_parquet_path is None:
-        obs_pq = root / ("obs_lam.parquet" if fam == "lam_bnl_ns_de_2p5km" else "obs_global.parquet")
+        obs_pq = root / _obs_parquet_name_for_family(fam)
     else:
         obs_pq = Path(obs_parquet_path)
 
-    states, epochs_s, static_4, hs_m, lsm = _ensure_state_memmap(zarr_p)
-    normalizer = PerLevelSINormalizer.load_json(norm_p)
+    states, epochs_s, static_4, static_raw, hs_m, lsm = _ensure_state_memmap(zarr_p, use_memmap=use_memmap)
+    normalizer = normalizer_override if normalizer_override is not None else PerLevelSINormalizer.load_json(norm_p)
     split_raw = json.loads(split_p.read_text(encoding="utf-8"))
     split = build_chronological_splits(
         epochs_s,
@@ -244,7 +314,7 @@ def load_compiled_archive(
     for slot in range(4):
         idx_s = split.train_idx[hrs == slot]
         if idx_s.size > 0:
-            step = max(1, len(idx_s) // 400)
+            step = max(1, len(idx_s) // 240)
             diurnal_mean[slot] = np.mean(states[idx_s[::step]], axis=0, dtype=np.float64)
     diurnal_delta = np.zeros((4, C_STATE, states.shape[2], states.shape[3]), dtype=np.float32)
     for slot in range(4):
@@ -277,12 +347,18 @@ def load_compiled_archive(
             obs_by_epoch = {int(e): (int(s), int(s + c)) for e, s, c in zip(uniq_ep, starts, counts)}
 
     spec = build_analysis_domain_spec(fam, nz=65)
+    static_7 = (
+        static_raw.astype(np.float32)
+        if static_raw.shape[0] == C_STATIC_UNIFIED
+        else build_static_conditioning(spec, hs_m, lsm, unified=True)
+    )
     return CompiledArchive(
         domain_family=fam,
         spec=spec,
         states=states,
         epochs_s=epochs_s,
         static_4=static_4,
+        static_7=static_7,
         hs_m=hs_m,
         lsm=lsm,
         normalizer=normalizer,
@@ -883,6 +959,9 @@ class AI4DVarEpisodeDataset(Dataset):
         is_train: bool,
         seed: int = 123,
         max_obs_per_episode: int = 1200,
+        normalizer_override: Optional[PerLevelSINormalizer] = None,
+        use_unified_static: bool = False,
+        multiscale_crop_prob: float = 0.0,
     ):
         self.archive = archive
         # Ensure t0 - 24h causal lag stays strictly inside the split (never cross the 14-day buffer!)
@@ -891,12 +970,80 @@ class AI4DVarEpisodeDataset(Dataset):
         self.is_train = bool(is_train)
         self.seed = int(seed)
         self.max_obs = int(max_obs_per_episode)
+        self.normalizer = normalizer_override if normalizer_override is not None else archive.normalizer
+        self.use_unified_static = bool(use_unified_static)
+        self.multiscale_crop_prob = float(multiscale_crop_prob)
         self.qc_model = qc_model.cpu().eval()
         for p in self.qc_model.parameters():
             p.requires_grad_(False)
 
     def __len__(self) -> int:
         return int(len(self.indices))
+
+    def _crop_and_resample_lam(
+        self,
+        bg_4d: np.ndarray,
+        true_phys: np.ndarray,
+        rng: np.random.Generator,
+    ) -> Tuple[DomainSpec, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Random sub-domain crop resampled to 64x64 to teach fine/sub-km LAM spatial scales."""
+        from dataclasses import replace
+
+        base = self.archive.spec
+        ny, nx = base.ny, base.nx
+        crop_n = int(rng.integers(max(20, min(ny, nx) // 3), max(21, (3 * min(ny, nx)) // 4 + 1)))
+        j0 = int(rng.integers(0, ny - crop_n + 1))
+        i0 = int(rng.integers(0, nx - crop_n + 1))
+
+        x_sub = np.linspace(float(base.x_m[i0]), float(base.x_m[i0 + crop_n - 1]), nx, dtype=np.float64)
+        y_sub = np.linspace(float(base.y_m[j0]), float(base.y_m[j0 + crop_n - 1]), ny, dtype=np.float64)
+        dx_s = float(x_sub[1] - x_sub[0])
+        dy_s = float(y_sub[1] - y_sub[0])
+        xx, yy = np.meshgrid(x_sub, y_sub)
+        assert base.projection is not None
+        lat2d, lon2d = base.projection.xy_to_latlon(xx, yy)
+        crop_spec = replace(
+            base,
+            name=f"{base.name}_crop{crop_n}",
+            x_m=x_sub,
+            y_m=y_sub,
+            dx_m=dx_s,
+            dy_m=dy_s,
+            lat2d=lat2d,
+            lon2d=lon2d,
+            map_factor=base.projection.map_scale_factor(lat2d),
+            coriolis_f=base.projection.coriolis_f(lat2d),
+        )
+        bg_c = F.interpolate(
+            torch.from_numpy(bg_4d[:, :, j0 : j0 + crop_n, i0 : i0 + crop_n]),
+            size=(ny, nx),
+            mode="bilinear",
+            align_corners=True,
+        ).numpy()
+        tr_c = F.interpolate(
+            torch.from_numpy(true_phys[:, j0 : j0 + crop_n, i0 : i0 + crop_n]).unsqueeze(0),
+            size=(ny, nx),
+            mode="bilinear",
+            align_corners=True,
+        ).squeeze(0).numpy()
+        hs_c = F.interpolate(
+            torch.from_numpy(self.archive.hs_m[j0 : j0 + crop_n, i0 : i0 + crop_n])[None, None],
+            size=(ny, nx),
+            mode="bilinear",
+            align_corners=True,
+        )[0, 0].numpy()
+        lsm_c = np.clip(
+            F.interpolate(
+                torch.from_numpy(self.archive.lsm[j0 : j0 + crop_n, i0 : i0 + crop_n])[None, None],
+                size=(ny, nx),
+                mode="bilinear",
+                align_corners=True,
+            )[0, 0].numpy(),
+            0.0,
+            1.0,
+        )
+        st_c = build_static_conditioning(crop_spec, hs_c, lsm_c, unified=True)
+        return crop_spec, bg_c, tr_c, hs_c, lsm_c, st_c
 
     def __getitem__(self, item: int) -> Dict[str, Any]:
         idx_t0 = int(self.indices[item])
@@ -911,6 +1058,21 @@ class AI4DVarEpisodeDataset(Dataset):
             nmc_train_indices=self.indices if self.is_train else None,
             augment_nmc=self.is_train,
         )
+
+        ep_spec = self.archive.spec
+        ep_hs = self.archive.hs_m
+        ep_lsm = self.archive.lsm
+        ep_static = self.archive.static_7 if self.use_unified_static else self.archive.static_4
+        if (
+            self.is_train
+            and self.use_unified_static
+            and (not ep_spec.is_periodic_lon)
+            and self.multiscale_crop_prob > 0.0
+            and float(rng.random()) < self.multiscale_crop_prob
+        ):
+            ep_spec, bg_4d_phys, true_phys, ep_hs, ep_lsm, ep_static = self._crop_and_resample_lam(
+                bg_4d_phys, true_phys, rng
+            )
 
         # Real archived observations (80% assimilate + 20% withheld_verify)
         obs_all = _gather_window_obs(self.archive, idx_t0, include_withheld=True)
@@ -953,9 +1115,9 @@ class AI4DVarEpisodeDataset(Dataset):
             feat, l13, d_arr, _z, _h = _eval_qc_features_fast(
                 obs_assim,
                 bg_4d_phys,
-                self.archive.spec,
-                self.archive.hs_m,
-                self.archive.lsm,
+                ep_spec,
+                ep_hs,
+                ep_lsm,
                 ep_t0,
                 run_titan=False,  # Fast KD-tree buddy stats during data-loading; full TITAN used in eval/driver
             )
@@ -973,20 +1135,20 @@ class AI4DVarEpisodeDataset(Dataset):
                 obs_assim["var_types"],
                 d_arr,
                 r_inv_eff,
-                self.archive.spec,
-                self.archive.normalizer.std,
+                ep_spec,
+                self.normalizer.std,
                 bg_state_phys=bg_4d_phys[1],
                 half_win_sec=21_600.0,
             )
         else:
-            ny, nx = self.archive.spec.ny, self.archive.spec.nx
+            ny, nx = ep_spec.ny, ep_spec.nx
             innov_4d = np.zeros((3, C_STATE, ny, nx), dtype=np.float32)
             prec_4d = np.zeros((3, C_STATE, ny, nx), dtype=np.float32)
 
         # Normalize 4D background & truth strictly using Train-fitted normalizer
         eps_3 = np.array([ep_t0 - 21_600, ep_t0, ep_t0 + 21_600], dtype=np.int64)
-        bg_norm_4d = self.archive.normalizer.normalize_np(bg_4d_phys, eps_3)
-        true_norm = self.archive.normalizer.normalize_np(true_phys, np.array([ep_t0], dtype=np.int64))
+        bg_norm_4d = self.normalizer.normalize_np(bg_4d_phys, eps_3)
+        true_norm = self.normalizer.normalize_np(true_phys, np.array([ep_t0], dtype=np.int64))
         doy_b = doy_basis_from_epochs([ep_t0])[0].astype(np.float32)
 
         # Pack fixed-max withheld station observations for optional independent obs-space loss
@@ -997,8 +1159,7 @@ class AI4DVarEpisodeDataset(Dataset):
         wh_val = np.zeros(max_wh, dtype=np.float32)
         wh_sig = np.ones(max_wh, dtype=np.float32)
         n_wh = 0
-        spec = self.archive.spec
-        ny, nx = spec.ny, spec.nx
+        ny, nx = ep_spec.ny, ep_spec.nx
         if withheld_idx.size > 0:
             if withheld_idx.size > max_wh:
                 withheld_idx = np.sort(rng.choice(withheld_idx, size=max_wh, replace=False))
@@ -1011,14 +1172,14 @@ class AI4DVarEpisodeDataset(Dataset):
                 ch_map = {"ps": "ps", "t2m": "t2m", "qv2m": "q2m", "u_geo": "u10", "v_geo": "v10", "sst": "sst"}
                 ch_i = VAR2D_IDX[ch_map[vt]]
                 la, lo = float(obs_all["lats"][wi]), float(obs_all["lons"][wi])
-                if spec.is_projected and spec.projection is not None:
-                    ox, oy = spec.projection.latlon_to_xy(la, lo)
-                    fx = (float(ox) - float(spec.x_m[0])) / float(spec.x_m[1] - spec.x_m[0])
-                    fy = (float(oy) - float(spec.y_m[0])) / float(spec.y_m[1] - spec.y_m[0])
+                if ep_spec.is_projected and ep_spec.projection is not None:
+                    ox, oy = ep_spec.projection.latlon_to_xy(la, lo)
+                    fx = (float(ox) - float(ep_spec.x_m[0])) / float(ep_spec.x_m[1] - ep_spec.x_m[0])
+                    fy = (float(oy) - float(ep_spec.y_m[0])) / float(ep_spec.y_m[1] - ep_spec.y_m[0])
                 else:
-                    lo_n = lo % 360.0 if float(spec.x_m[-1]) > 180.0 else (((lo + 180.0) % 360.0) - 180.0)
-                    fx = ((lo_n - float(spec.x_m[0])) / float(spec.x_m[1] - spec.x_m[0])) % float(nx)
-                    fy = (la - float(spec.y_m[0])) / float(spec.y_m[1] - spec.y_m[0])
+                    lo_n = lo % 360.0 if float(ep_spec.x_m[-1]) > 180.0 else (((lo + 180.0) % 360.0) - 180.0)
+                    fx = ((lo_n - float(ep_spec.x_m[0])) / float(ep_spec.x_m[1] - ep_spec.x_m[0])) % float(nx)
+                    fy = (la - float(ep_spec.y_m[0])) / float(ep_spec.y_m[1] - ep_spec.y_m[0])
                 if 0.0 <= fx <= nx - 1.0 and 0.0 <= fy <= ny - 1.0:
                     wh_ch[n_wh] = ch_i
                     wh_x[n_wh] = (2.0 * fx / max(nx - 1, 1)) - 1.0
@@ -1032,7 +1193,7 @@ class AI4DVarEpisodeDataset(Dataset):
             "true_norm": torch.from_numpy(true_norm),
             "innov_4d": torch.from_numpy(innov_4d),
             "prec_4d": torch.from_numpy(prec_4d),
-            "static": torch.from_numpy(self.archive.static_4),
+            "static": torch.from_numpy(ep_static),
             "doy_basis": torch.from_numpy(doy_b),
             "wh_ch": torch.from_numpy(wh_ch),
             "wh_xy": torch.from_numpy(np.stack([wh_x, wh_y], axis=-1)),  # (max_wh, 2)
@@ -1327,4 +1488,499 @@ def train_ai_4dvar_stage(
         val_metrics=val_metrics,
     )
     logger.info("[%s][AI-4DVar] Saved bundled checkpoint %s (best val=%.4f, peak VRAM=%.0f MB)", archive.domain_family, ckpt_out, early.best_score, peak_vram_mb)
+    return best_model, val_metrics
+
+
+def _mirror_checkpoint_if_needed(ckpt_path: Path, rel_subpath: str) -> None:
+    """Copy portable ~15 MB unified checkpoint + sha256 into DEFAULT_AI_CKPT_ROOT if stored externally."""
+    target = DEFAULT_AI_CKPT_ROOT / rel_subpath
+    try:
+        if ckpt_path.resolve() == target.resolve():
+            return
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ckpt_path, target)
+        sha_src = ckpt_path.with_suffix(".sha256")
+        if sha_src.is_file():
+            shutil.copy2(sha_src, target.with_suffix(".sha256"))
+    except Exception as exc:
+        logger.warning("Could not mirror checkpoint %s -> %s: %s", ckpt_path, target, exc)
+
+
+def _train_ai_qc_on_tensors(
+    tag: str,
+    tr_data: Dict[str, np.ndarray],
+    va_data: Dict[str, np.ndarray],
+    ckpt_path: Path,
+    split_metadata: Dict[str, Any],
+    *,
+    epochs: int = 30,
+    batch_size: int = 2048,
+    lr: float = 1e-3,
+    patience: int = 8,
+    seed: int = 42,
+) -> Tuple[nn.Module, Dict[str, Any]]:
+    device = configure_rtx3060_cuda()
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+
+    model = build_ai_qc_model(in_features=F_QC, hidden_dim=192, n_blocks=4, dropout=0.1).to(device)
+    pos_cnt = float(np.sum(tr_data["y_outlier"] > 0.5))
+    neg_cnt = float(np.sum(tr_data["y_outlier"] <= 0.5))
+    pos_weight = torch.tensor([min(8.0, max(1.0, neg_cnt / max(pos_cnt, 1.0)))], device=device, dtype=torch.float32)
+    bce = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4, fused=(device.type == "cuda"))
+    sched_warm = torch.optim.lr_scheduler.LinearLR(opt, start_factor=0.1, total_iters=max(1, min(3, epochs // 5)))
+    sched_plat = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="min", factor=0.5, patience=3, min_lr=1e-5)
+    ema = ModelEMA(model, decay=0.99)
+    early = EarlyStopping(patience=patience, min_delta=1e-4, mode="min")
+
+    x_tr = torch.from_numpy(tr_data["features"])
+    y_tr = torch.from_numpy(tr_data["y_outlier"])
+    z_tr = torch.from_numpy(tr_data["z_bg"])
+    x_va = torch.from_numpy(va_data["features"]).to(device)
+    y_va = torch.from_numpy(va_data["y_outlier"]).to(device)
+    z_va = torch.from_numpy(va_data["z_bg"]).to(device)
+
+    n_tr = x_tr.shape[0]
+    history: List[Dict[str, float]] = []
+
+    for ep in range(1, epochs + 1):
+        model.train()
+        perm = torch.randperm(n_tr)
+        tr_loss_sum = 0.0
+        n_batches = 0
+        for s0 in range(0, n_tr, batch_size):
+            idx_b = perm[s0 : s0 + batch_size]
+            xb = x_tr[idx_b].to(device, non_blocking=True)
+            yb = y_tr[idx_b].to(device, non_blocking=True)
+            zb = z_tr[idx_b].to(device, non_blocking=True)
+
+            opt.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+                logit, log_infl = model(xb)
+            logit_f = logit.float()
+            log_infl_f = log_infl.float()
+            loss_cls = bce(logit_f, yb)
+            clean_m = (yb < 0.5).float()
+            z_clamped = torch.clamp(zb, -10.0, 10.0)
+            loss_nll = 0.5 * torch.sum(
+                clean_m * (2.0 * log_infl_f + (z_clamped * torch.exp(-log_infl_f)) ** 2)
+            ) / torch.clamp(clean_m.sum(), min=1.0)
+            loss = loss_cls + 0.25 * loss_nll
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            ema.update(model)
+            tr_loss_sum += float(loss.item())
+            n_batches += 1
+
+        if ep <= sched_warm.total_iters:
+            sched_warm.step()
+
+        ema_sd = ema.state_dict_for(model)
+        eval_m = build_ai_qc_model(in_features=F_QC, hidden_dim=192, n_blocks=4, dropout=0.1).to(device)
+        eval_m.load_state_dict({k: v.to(device) for k, v in ema_sd.items()})
+        eval_m.eval()
+        with torch.inference_mode():
+            v_logit, v_infl = eval_m(x_va)
+            v_cls = bce(v_logit.float(), y_va)
+            v_clean = (y_va < 0.5).float()
+            v_nll = 0.5 * torch.sum(
+                v_clean * (2.0 * v_infl.float() + (torch.clamp(z_va, -10.0, 10.0) * torch.exp(-v_infl.float())) ** 2)
+            ) / torch.clamp(v_clean.sum(), min=1.0)
+            val_loss = float((v_cls + 0.25 * v_nll).item())
+            probs = torch.sigmoid(v_logit.float()).cpu().numpy()
+
+        sched_plat.step(val_loss)
+        y_np = va_data["y_outlier"] > 0.5
+        pred = probs >= 0.5
+        tp = int(np.sum(pred & y_np))
+        fp = int(np.sum(pred & (~y_np)))
+        fn = int(np.sum((~pred) & y_np))
+        prec = tp / max(1, tp + fp)
+        rec = tp / max(1, tp + fn)
+        f1 = 2.0 * prec * rec / max(1e-9, prec + rec)
+        history.append({"epoch": ep, "train_loss": tr_loss_sum / max(1, n_batches), "val_loss": val_loss, "val_f1": f1})
+        logger.info(
+            "[%s][AI-QC] epoch=%02d/%02d | train=%.4f | val=%.4f | P=%.3f R=%.3f F1=%.3f",
+            tag, ep, epochs, tr_loss_sum / max(1, n_batches), val_loss, prec, rec, f1,
+        )
+        if early.step(val_loss, ep, ema_sd):
+            logger.info("[%s][AI-QC] Early stopping triggered at epoch %d (best=%d)", tag, ep, early.best_epoch)
+            break
+
+    assert early.best_state_dict is not None
+    best_model = build_ai_qc_model(in_features=F_QC, hidden_dim=192, n_blocks=4, dropout=0.1).to(device)
+    best_model.load_state_dict({k: v.to(device) for k, v in early.best_state_dict.items()})
+    best_model.eval()
+
+    with torch.inference_mode():
+        v_logit, _ = best_model(x_va)
+        probs = torch.sigmoid(v_logit.float()).cpu().numpy()
+    from sklearn.metrics import roc_auc_score
+    y_true_b = (va_data["y_outlier"] > 0.5).astype(np.int32)
+    auroc = float(roc_auc_score(y_true_b, probs)) if len(np.unique(y_true_b)) > 1 else float("nan")
+    pred_b = probs >= 0.5
+    tp = int(np.sum(pred_b & (y_true_b == 1)))
+    fp = int(np.sum(pred_b & (y_true_b == 0)))
+    fn = int(np.sum((~pred_b) & (y_true_b == 1)))
+    val_metrics = {
+        "best_epoch": early.best_epoch,
+        "best_val_loss": early.best_score,
+        "val_auroc": auroc,
+        "val_precision": tp / max(1, tp + fp),
+        "val_recall": tp / max(1, tp + fn),
+        "val_f1": (2 * tp) / max(1, 2 * tp + fp + fn),
+        "n_train_obs": int(n_tr),
+        "n_val_obs": int(len(y_true_b)),
+        "history": history,
+    }
+    save_ai_qc_checkpoint(
+        ckpt_path,
+        best_model,
+        domain_family=tag,
+        val_metrics=val_metrics,
+        split_metadata=split_metadata,
+    )
+    logger.info("[%s][AI-QC] Saved best checkpoint %s (val AUROC=%.4f, F1=%.4f)", tag, ckpt_path, auroc, val_metrics["val_f1"])
+    return best_model, val_metrics
+
+
+def train_unified_ai_qc_stage(
+    archives: Sequence[CompiledArchive],
+    ckpt_root: Path | str = DEFAULT_AI_CKPT_ROOT,
+    *,
+    epochs: int = 30,
+    batch_size: int = 2048,
+    lr: float = 1e-3,
+    patience: int = 8,
+    max_train_ts_per_dom: int = 350,
+    max_val_ts_per_dom: int = 120,
+    seed: int = 42,
+    mirror_to_default: bool = True,
+) -> Tuple[nn.Module, Dict[str, Any]]:
+    """Train ONE unified `AIQualityControlNet` jointly across all domain archives (global + D2 EU + LAM)."""
+    if not archives:
+        raise ValueError("Need at least one CompiledArchive for unified AI-QC training.")
+    tr_parts, va_parts = [], []
+    for k_i, arch in enumerate(archives):
+        logger.info("[unified/%s][AI-QC] Extracting Train/Val QC tensors...", arch.domain_family)
+        tr_parts.append(
+            build_qc_training_tensors(
+                arch, arch.split.train_idx, max_timestamps=max_train_ts_per_dom, seed=seed + 10 * k_i, inject_synthetic_outliers=True
+            )
+        )
+        va_parts.append(
+            build_qc_training_tensors(
+                arch, arch.split.val_idx, max_timestamps=max_val_ts_per_dom, seed=seed + 10 * k_i + 1, inject_synthetic_outliers=True
+            )
+        )
+    tr_cat = {k: np.concatenate([p[k] for p in tr_parts], axis=0) for k in tr_parts[0]}
+    va_cat = {k: np.concatenate([p[k] for p in va_parts], axis=0) for k in va_parts[0]}
+    ckpt_path = Path(ckpt_root) / "unified" / "ai_qc_best.pt"
+    split_meta = {a.domain_family: a.split.to_metadata() for a in archives}
+    model, met = _train_ai_qc_on_tensors(
+        "unified",
+        tr_cat,
+        va_cat,
+        ckpt_path,
+        split_meta,
+        epochs=epochs,
+        batch_size=batch_size,
+        lr=lr,
+        patience=patience,
+        seed=seed,
+    )
+    if mirror_to_default:
+        _mirror_checkpoint_if_needed(ckpt_path, "unified/ai_qc_best.pt")
+    return model, met
+
+
+def train_unified_ai_4dvar_stage(
+    archives: Sequence[CompiledArchive],
+    ckpt_root: Path | str = DEFAULT_AI_CKPT_ROOT,
+    *,
+    unified_normalizer: Optional[PerLevelSINormalizer] = None,
+    qc_ckpt_path: Optional[Path | str] = None,
+    epochs: int = 40,
+    batch_size: int = 8,
+    grad_accum_steps: int = 4,
+    lr: float = 3e-4,
+    base_ch: int = 64,
+    n_iters: int = 4,
+    patience: int = 10,
+    use_compile: bool = False,
+    num_workers: int = 2,
+    seed: int = 42,
+    smoke_test: bool = False,
+) -> Tuple[nn.Module, Dict[str, Any]]:
+    """Train ONE unified multi-scale `AI4DVarSolver` (C_STATIC_UNIFIED=7) across all global/regional/LAM archives."""
+    if not archives:
+        raise ValueError("Need at least one CompiledArchive for unified AI 4D-Var training.")
+
+    device = configure_rtx3060_cuda()
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+
+    uni_dir = Path(ckpt_root) / "unified"
+    uni_dir.mkdir(parents=True, exist_ok=True)
+    if qc_ckpt_path is None:
+        qc_ckpt_path = uni_dir / "ai_qc_best.pt"
+    qc_model, _ = load_ai_qc_model(qc_ckpt_path, device="cpu")
+
+    # Fit or use strictly Train-only unified normalizer across all domains
+    if unified_normalizer is None:
+        min_tr_end = min(int(a.split.train_end_epoch) for a in archives)
+        st_batches, ep_batches, sw_list, lsm_list = [], [], [], []
+        for a in archives:
+            step = max(1, len(a.split.train_idx) // (48 if smoke_test else 3_000))
+            sel = a.split.train_idx[::step]
+            st_batches.append(np.asarray(a.states[sel], dtype=np.float32))
+            ep_batches.append(a.epochs_s[sel])
+            cos_w = np.maximum(np.cos(np.radians(a.spec.lat2d)), 0.01) if a.spec.is_spherical else np.ones_like(a.spec.lat2d)
+            sw_list.append(cos_w)
+            lsm_list.append(a.lsm)
+        unified_normalizer = PerLevelSINormalizer("unified").fit_multi(
+            st_batches,
+            ep_batches,
+            allowed_max_train_ts=min_tr_end,
+            spatial_weights_list=sw_list,
+            lsm_list=lsm_list,
+        )
+
+    ch_w = _build_channel_loss_weights(device)
+    dom_loaders: List[Dict[str, Any]] = []
+    for k_i, arch in enumerate(archives):
+        is_per = bool(arch.spec.is_periodic_lon)
+        tr_idx = arch.split.train_idx[:32] if smoke_test else arch.split.train_idx
+        va_idx = arch.split.val_idx[:20] if smoke_test else arch.split.val_idx[:: max(1, len(arch.split.val_idx) // 280)]
+        ds_tr = AI4DVarEpisodeDataset(
+            arch,
+            tr_idx,
+            qc_model,
+            is_train=True,
+            seed=seed + 100 * k_i,
+            normalizer_override=unified_normalizer,
+            use_unified_static=True,
+            multiscale_crop_prob=(0.0 if is_per else 0.35),
+        )
+        ds_va = AI4DVarEpisodeDataset(
+            arch,
+            va_idx,
+            qc_model,
+            is_train=False,
+            seed=seed + 999 + 100 * k_i,
+            normalizer_override=unified_normalizer,
+            use_unified_static=True,
+            multiscale_crop_prob=0.0,
+        )
+        dl_tr = DataLoader(
+            ds_tr,
+            batch_size=batch_size,
+            shuffle=True,
+            num_workers=num_workers,
+            pin_memory=(device.type == "cuda"),
+            persistent_workers=(num_workers > 0),
+            drop_last=False,
+        )
+        dl_va = DataLoader(
+            ds_va,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=max(0, min(1, num_workers)),
+            pin_memory=(device.type == "cuda"),
+        )
+        ny, nx = arch.spec.ny, arch.spec.nx
+        if is_per:
+            lat_w = np.maximum(np.cos(np.radians(arch.spec.lat2d)), 0.05).astype(np.float32)
+            lat_w = lat_w / np.mean(lat_w)
+            area_w = torch.from_numpy(lat_w).to(device).view(1, 1, ny, nx)
+        else:
+            area_w = torch.ones((1, 1, ny, nx), device=device, dtype=torch.float32)
+        dom_loaders.append({
+            "family": arch.domain_family,
+            "is_periodic_lon": is_per,
+            "dl_tr": dl_tr,
+            "dl_va": dl_va,
+            "area_w": area_w,
+        })
+
+    raw_model = build_ai_4dvar_model(
+        state_channels=C_STATE,
+        static_channels=C_STATIC_UNIFIED,
+        base_ch=base_ch,
+        n_iters=n_iters,
+        huber_delta=3.0,
+        is_periodic_lon=False,
+        grad_checkpoint=True,
+    ).to(device)
+
+    sample_b = next(iter(dom_loaders[0]["dl_tr"]))
+    model = maybe_compile_model(
+        raw_model,
+        (
+            sample_b["bg_norm_4d"][:2].to(device),
+            sample_b["innov_4d"][:2].to(device),
+            sample_b["prec_4d"][:2].to(device),
+            sample_b["static"][:2].to(device),
+        ),
+        use_compile=use_compile,
+        device=device,
+    )
+
+    batches_per_epoch = sum(len(d["dl_tr"]) for d in dom_loaders)
+    eff_accum = max(len(dom_loaders), int(grad_accum_steps))
+    steps_per_epoch = max(1, math.ceil(batches_per_epoch / eff_accum))
+    total_opt_steps = max(2, epochs * steps_per_epoch)
+    warm_steps = max(1, int(round(0.05 * total_opt_steps)))
+
+    opt = torch.optim.AdamW(raw_model.parameters(), lr=lr, weight_decay=1e-4, fused=(device.type == "cuda"))
+    sched = torch.optim.lr_scheduler.SequentialLR(
+        opt,
+        schedulers=[
+            torch.optim.lr_scheduler.LinearLR(opt, start_factor=0.1, total_iters=warm_steps),
+            torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, total_opt_steps - warm_steps), eta_min=1e-6),
+        ],
+        milestones=[warm_steps],
+    )
+    ema = ModelEMA(raw_model, decay=0.995)
+    early = EarlyStopping(patience=patience, min_delta=1e-4, mode="min")
+
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
+    history: List[Dict[str, Any]] = []
+    for ep in range(1, epochs + 1):
+        t_ep0 = time.perf_counter()
+        model.train()
+        opt.zero_grad(set_to_none=True)
+        tr_loss_acc = 0.0
+        n_tr_batches = 0
+
+        iters = [iter(d["dl_tr"]) for d in dom_loaders]
+        active = list(range(len(dom_loaders)))
+        step_i = 0
+        while active:
+            next_active: List[int] = []
+            for d_i in active:
+                try:
+                    batch = next(iters[d_i])
+                except StopIteration:
+                    continue
+                next_active.append(d_i)
+                dl_info = dom_loaders[d_i]
+                is_per = dl_info["is_periodic_lon"]
+
+                bg4 = batch["bg_norm_4d"].to(device, non_blocking=True)
+                inn4 = batch["innov_4d"].to(device, non_blocking=True)
+                pre4 = batch["prec_4d"].to(device, non_blocking=True)
+                stat = batch["static"].to(device, non_blocking=True)
+                batch_dev = {k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in batch.items()}
+
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+                    dx_norm = model(bg4, inn4, pre4, stat, periodic_lon=is_per)
+                loss, _ = _compute_4dvar_loss(dx_norm, batch_dev, unified_normalizer, dl_info["area_w"], ch_w, is_per)
+                (loss / float(eff_accum)).backward()
+
+                tr_loss_acc += float(loss.item())
+                n_tr_batches += 1
+                step_i += 1
+                if step_i % eff_accum == 0:
+                    torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+                    opt.step()
+                    sched.step()
+                    ema.update(raw_model)
+                    opt.zero_grad(set_to_none=True)
+            active = next_active
+
+        if step_i % eff_accum != 0:
+            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+            opt.step()
+            sched.step()
+            ema.update(raw_model)
+            opt.zero_grad(set_to_none=True)
+
+        # Evaluate EMA shadow weights across ALL domains' validation splits
+        ema_sd = ema.state_dict_for(raw_model)
+        eval_m = build_ai_4dvar_model(
+            state_channels=C_STATE,
+            static_channels=C_STATIC_UNIFIED,
+            base_ch=base_ch,
+            n_iters=n_iters,
+            huber_delta=3.0,
+            is_periodic_lon=False,
+            grad_checkpoint=False,
+        ).to(device)
+        eval_m.load_state_dict({k: v.to(device) for k, v in ema_sd.items()})
+        eval_m.eval()
+
+        per_dom_val: Dict[str, float] = {}
+        with torch.inference_mode():
+            for dl_info in dom_loaders:
+                v_sum, v_cnt = 0.0, 0
+                is_per = dl_info["is_periodic_lon"]
+                for batch in dl_info["dl_va"]:
+                    bg4 = batch["bg_norm_4d"].to(device, non_blocking=True)
+                    inn4 = batch["innov_4d"].to(device, non_blocking=True)
+                    pre4 = batch["prec_4d"].to(device, non_blocking=True)
+                    stat = batch["static"].to(device, non_blocking=True)
+                    batch_dev = {k: (v.to(device, non_blocking=True) if torch.is_tensor(v) else v) for k, v in batch.items()}
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+                        dx_norm = eval_m(bg4, inn4, pre4, stat, periodic_lon=is_per)
+                    v_loss, _ = _compute_4dvar_loss(dx_norm, batch_dev, unified_normalizer, dl_info["area_w"], ch_w, is_per)
+                    v_sum += float(v_loss.item())
+                    v_cnt += 1
+                per_dom_val[dl_info["family"]] = v_sum / max(1, v_cnt)
+
+        del eval_m
+        tr_ep = tr_loss_acc / max(1, n_tr_batches)
+        va_ep = float(np.mean(list(per_dom_val.values())))
+        dt_ep = time.perf_counter() - t_ep0
+        peak_mb = (torch.cuda.max_memory_allocated(device) / (1024 * 1024)) if device.type == "cuda" else 0.0
+        dom_str = " ".join(f"{k}={v:.4f}" for k, v in per_dom_val.items())
+        history.append({"epoch": ep, "train_loss": tr_ep, "val_loss": va_ep, "val_by_domain": per_dom_val, "lr": float(opt.param_groups[0]["lr"]), "peak_vram_mb": peak_mb})
+        logger.info(
+            "[unified][AI-4DVar] epoch=%02d/%02d | train=%.4f | val=%.4f (%s) | lr=%.2e | vram=%.0fMB | %.1fs",
+            ep, epochs, tr_ep, va_ep, dom_str, opt.param_groups[0]["lr"], peak_mb, dt_ep,
+        )
+        if early.step(va_ep, ep, ema_sd):
+            logger.info("[unified][AI-4DVar] Early stopping at epoch %d (best=%d)", ep, early.best_epoch)
+            break
+
+    assert early.best_state_dict is not None
+    best_model = build_ai_4dvar_model(
+        state_channels=C_STATE,
+        static_channels=C_STATIC_UNIFIED,
+        base_ch=base_ch,
+        n_iters=n_iters,
+        huber_delta=3.0,
+        is_periodic_lon=False,
+        grad_checkpoint=False,
+    ).to(device)
+    best_model.load_state_dict({k: v.to(device) for k, v in early.best_state_dict.items()})
+    best_model.eval()
+
+    peak_vram_mb = (torch.cuda.max_memory_allocated(device) / (1024 * 1024)) if device.type == "cuda" else 0.0
+    val_metrics = {
+        "best_epoch": early.best_epoch,
+        "best_val_loss": early.best_score,
+        "peak_vram_mb": peak_vram_mb,
+        "domains": [a.domain_family for a in archives],
+        "history": history,
+    }
+    ckpt_out = uni_dir / "ai_4dvar_best.pt"
+    save_ai_da_checkpoint(
+        ckpt_out,
+        domain_family="unified",
+        model=best_model,
+        normalizer_dict=unified_normalizer.to_dict(),
+        ai_qc_model=qc_model,
+        split_metadata={a.domain_family: a.split.to_metadata() for a in archives},
+        train_metrics={"epochs_ran": len(history)},
+        val_metrics=val_metrics,
+    )
+    if not smoke_test:
+        _mirror_checkpoint_if_needed(ckpt_out, "unified/ai_4dvar_best.pt")
+    logger.info("[unified][AI-4DVar] Saved bundled checkpoint %s (best val=%.4f, peak VRAM=%.0f MB)", ckpt_out, early.best_score, peak_vram_mb)
     return best_model, val_metrics

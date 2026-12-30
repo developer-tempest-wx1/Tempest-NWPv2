@@ -324,7 +324,7 @@ def save_sounding_points_to_wx1(
         ("u_wind", arr_u, "m/s"),
         ("v_wind", arr_v, "m/s"),
         ("time", arr_time, "seconds_since_epoch"),
-        ("humidity", arr_rh, "percent"),
+        ("rh", arr_rh, "percent"),
     ]:
         v_path = out_dir / f"{file_prefix}_{name}.wx1"
         wx1.write_array(

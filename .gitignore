@@ -40,3 +40,6 @@ config/knmi_api_key.txt
 *.key
 *.pem
 .DS_Store
+
+*.bak
+*:Zone.Identifier

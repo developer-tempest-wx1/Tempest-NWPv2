@@ -35,6 +35,17 @@ N_AI_PLEV: int = len(AI_PLEV_HPA)
 STATIC_CHANNELS: Tuple[str, ...] = ("hs_norm", "lsm", "sin_lat", "cos_lat")
 C_STATIC: int = len(STATIC_CHANNELS)
 
+STATIC_CHANNELS_UNIFIED: Tuple[str, ...] = (
+    "hs_norm",
+    "lsm",
+    "sin_lat",
+    "cos_lat",
+    "log_dx_norm",
+    "log_dy_norm",
+    "is_periodic_lon",
+)
+C_STATIC_UNIFIED: int = len(STATIC_CHANNELS_UNIFIED)
+
 # Seasons required in validation split: DJF (12,1,2), MAM (3,4,5), JJA (6,7,8), SON (9,10,11)
 _SEASON_BY_MONTH = {
     12: "DJF", 1: "DJF", 2: "DJF",
@@ -153,46 +164,105 @@ CHANNEL_IS_LOG1P: np.ndarray = np.array([c.transform == "log1p_zscore" for c in 
 
 
 def resolve_domain_family(domain_name: str) -> str:
-    """Map any Tempest domain preset name to one of the two AI-DA checkpoint families."""
+    """Map any Tempest domain preset name to its AI-DA checkpoint family (`unified`, `d1_global`, `d2_eu_lcc`, `lam_bnl_ns_de_2p5km`)."""
     key = str(domain_name).strip().lower().replace("-", "_")
+    if key == "unified":
+        return "unified"
+    if key in ("d2", "d2_eu", "d2_eu_lcc", "d2_europe", "d2_europe_7p5km") or key.startswith("d2_eu"):
+        return "d2_eu_lcc"
     if key.startswith("d1") or "global" in key:
         return "d1_global"
     return "lam_bnl_ns_de_2p5km"
+
+
+def build_static_conditioning(
+    spec: DomainSpec,
+    hs_m: np.ndarray,
+    lsm: np.ndarray,
+    *,
+    unified: bool = True,
+) -> np.ndarray:
+    """Build 4-ch legacy or 7-ch multi-scale resolution/geometry static conditioning tensor `(C, ny, nx)`."""
+    hs_norm = np.asarray(hs_m, dtype=np.float32) / np.float32(2000.0)
+    lsm_f = np.clip(np.asarray(lsm, dtype=np.float32), 0.0, 1.0)
+    lat_r = np.radians(np.asarray(spec.lat2d, dtype=np.float32))
+    base = [hs_norm, lsm_f, np.sin(lat_r), np.cos(lat_r)]
+    if not unified:
+        return np.stack(base, axis=0).astype(np.float32)
+
+    dx_eff = np.maximum(float(spec.dx_m) / np.maximum(np.asarray(spec.map_factor, dtype=np.float64), 0.1), 10.0)
+    log_dx_norm = np.clip((np.log10(dx_eff) - 4.0) / 1.5, -2.5, 2.5).astype(np.float32)
+    log_dy_val = np.float32(np.clip((math.log10(max(float(spec.dy_m), 10.0)) - 4.0) / 1.5, -2.5, 2.5))
+    log_dy_norm = np.full_like(log_dx_norm, log_dy_val)
+    is_per = np.full_like(log_dx_norm, np.float32(1.0 if spec.is_periodic_lon else 0.0))
+    return np.stack(base + [log_dx_norm, log_dy_norm, is_per], axis=0).astype(np.float32)
+
+
+def _build_coarse_projected_spec(
+    base: DomainSpec,
+    ny_c: int,
+    nx_c: int,
+    name: str,
+) -> DomainSpec:
+    from dataclasses import replace
+
+    x_m = np.linspace(float(base.x_m[0]), float(base.x_m[-1]), nx_c, dtype=np.float64)
+    y_m = np.linspace(float(base.y_m[0]), float(base.y_m[-1]), ny_c, dtype=np.float64)
+    dx_c = float(x_m[1] - x_m[0]) if nx_c > 1 else float(base.dx_m)
+    dy_c = float(y_m[1] - y_m[0]) if ny_c > 1 else float(base.dy_m)
+    xx, yy = np.meshgrid(x_m, y_m)
+    if base.is_projected and base.projection is not None:
+        lat2d, lon2d = base.projection.xy_to_latlon(xx, yy)
+        map_fac = base.projection.map_scale_factor(lat2d)
+        cor_f = base.projection.coriolis_f(lat2d)
+    else:
+        lon2d, lat2d = xx, yy
+        cos_lat = np.maximum(np.cos(np.radians(lat2d)), math.cos(math.radians(89.5)))
+        map_fac = 1.0 / cos_lat
+        cor_f = 2.0 * OMEGA_RAD_S * np.sin(np.radians(lat2d))
+    return replace(
+        base,
+        name=name,
+        ny=ny_c,
+        nx=nx_c,
+        dx_m=dx_c,
+        dy_m=dy_c,
+        x_m=x_m,
+        y_m=y_m,
+        lat2d=lat2d,
+        lon2d=lon2d,
+        map_factor=map_fac,
+        coriolis_f=cor_f,
+    )
+
+
+def build_dynamic_analysis_spec(
+    spec: DomainSpec,
+    nz: Optional[int] = None,
+    *,
+    max_grid: int = 64,
+) -> DomainSpec:
+    """Build an exact edge-to-edge analysis DomainSpec for ANY Tempest domain (global, D2, D3, LAM, sub-km LAM)."""
+    eff_nz = int(nz if nz is not None else spec.nz)
+    if spec.is_periodic_lon:
+        return build_analysis_domain_spec("d1_global", nz=eff_nz)
+    ny_c = max(16, (min(int(spec.ny), int(max_grid)) // 4) * 4)
+    nx_c = max(16, (min(int(spec.nx), int(max_grid)) // 4) * 4)
+    base = get_domain_spec(spec.name, nz=eff_nz) if spec.nz != eff_nz else spec
+    return _build_coarse_projected_spec(base, ny_c, nx_c, f"{spec.name}_ai{ny_c}x{nx_c}")
 
 
 def build_analysis_domain_spec(domain_family: str, nz: int = 65) -> DomainSpec:
     """Construct the canonical coarse analysis DomainSpec for AI 4D-Var training & inference.
 
     - `lam_bnl_ns_de_2p5km`: 64x64 LCC grid spanning exact edge-to-edge extent of the 2.5 km Benelux/NS/DE domain.
+    - `d2_eu_lcc`: 64x64 LCC grid spanning exact edge-to-edge extent of the European D2 7.5 km domain.
     - `d1_global`: 32x64 global equiangular grid matching WeatherBench2/ARCO-ERA5 64x32 cell centers directly.
     """
     fam = resolve_domain_family(domain_family)
-    if fam == "lam_bnl_ns_de_2p5km":
-        from dataclasses import replace
-
-        base = get_domain_spec("lam_bnl_ns_de_2p5km", nz=nz)
-        ny_c, nx_c = 64, 64
-        x_m = np.linspace(float(base.x_m[0]), float(base.x_m[-1]), nx_c, dtype=np.float64)
-        y_m = np.linspace(float(base.y_m[0]), float(base.y_m[-1]), ny_c, dtype=np.float64)
-        dx_c = float(x_m[1] - x_m[0])
-        dy_c = float(y_m[1] - y_m[0])
-        xx, yy = np.meshgrid(x_m, y_m)
-        assert base.projection is not None
-        lat2d, lon2d = base.projection.xy_to_latlon(xx, yy)
-        return replace(
-            base,
-            name="lam_bnl_ns_de_2p5km_ai64",
-            ny=ny_c,
-            nx=nx_c,
-            dx_m=dx_c,
-            dy_m=dy_c,
-            x_m=x_m,
-            y_m=y_m,
-            lat2d=lat2d,
-            lon2d=lon2d,
-            map_factor=base.projection.map_scale_factor(lat2d),
-            coriolis_f=base.projection.coriolis_f(lat2d),
-        )
+    if fam in ("lam_bnl_ns_de_2p5km", "d2_eu_lcc"):
+        base = get_domain_spec(fam, nz=nz)
+        return _build_coarse_projected_spec(base, 64, 64, f"{fam}_ai64")
 
     # Global 32x64 matching gs://weatherbench2/datasets/era5/1959-2023_01_10-6h-64x32_equiangular_conservative.zarr
     ny, nx = 32, 64
@@ -548,6 +618,130 @@ class PerLevelSINormalizer:
         self.fit_start_utc = epoch_to_iso(int(epochs.min()))
         self.fit_end_utc = epoch_to_iso(int(epochs.max()))
         self.n_train_samples = int(n)
+        return self
+
+    def fit_multi(
+        self,
+        state_batches: Sequence[np.ndarray],
+        epoch_batches: Sequence[np.ndarray | Sequence[Any]],
+        *,
+        allowed_max_train_ts: int | float | str,
+        spatial_weights_list: Optional[Sequence[Optional[np.ndarray]]] = None,
+        lsm_list: Optional[Sequence[Optional[np.ndarray]]] = None,
+    ) -> "PerLevelSINormalizer":
+        """Fit balanced unified statistics strictly on Train samples across multiple domains."""
+        if len(state_batches) == 0 or len(state_batches) != len(epoch_batches):
+            raise ValueError("state_batches and epoch_batches must be non-empty and equal length.")
+
+        max_allowed = int(timestamps_to_epoch_s([allowed_max_train_ts])[0])
+        min_ep = None
+        max_ep = None
+        total_samples = 0
+
+        bases: List[np.ndarray] = []
+        w_all: List[np.ndarray] = []
+        w_sea_all: List[np.ndarray] = []
+        ep_list: List[np.ndarray] = []
+
+        for d_idx, (st_b, ep_raw) in enumerate(zip(state_batches, epoch_batches)):
+            arr = np.asarray(st_b)
+            if arr.ndim != 4 or arr.shape[1] != C_STATE:
+                raise ValueError(f"Expected states shape (N, {C_STATE}, H, W), got {arr.shape}")
+            epochs = timestamps_to_epoch_s(ep_raw)
+            if len(epochs) != arr.shape[0] or arr.shape[0] == 0:
+                raise ValueError(f"Empty or mismatched epoch count in batch {d_idx}")
+            if int(epochs.max()) > max_allowed:
+                raise ValueError(
+                    f"DATA LEAKAGE BLOCKED: batch {d_idx} timestamp {epoch_to_iso(int(epochs.max()))} "
+                    f"> allowed Train max {epoch_to_iso(max_allowed)}!"
+                )
+            min_ep = int(epochs.min()) if min_ep is None else min(min_ep, int(epochs.min()))
+            max_ep = int(epochs.max()) if max_ep is None else max(max_ep, int(epochs.max()))
+            total_samples += int(arr.shape[0])
+            ep_list.append(epochs)
+            bases.append(doy_basis_from_epochs(epochs))
+
+            _, _, ny, nx = arr.shape
+            sw = spatial_weights_list[d_idx] if spatial_weights_list is not None else None
+            if sw is not None:
+                w2d = np.asarray(sw, dtype=np.float64)
+                w2d = w2d / np.maximum(np.sum(w2d), 1e-12)
+            else:
+                w2d = np.full((ny, nx), 1.0 / float(ny * nx), dtype=np.float64)
+            w_all.append(w2d)
+
+            lsm_d = lsm_list[d_idx] if lsm_list is not None else None
+            sea_mask = (np.asarray(lsm_d, dtype=np.float64) < 0.5) if lsm_d is not None else None
+            if sea_mask is not None and np.any(sea_mask):
+                ws = np.where(sea_mask, w2d, 0.0)
+                ws = ws / np.maximum(np.sum(ws), 1e-12)
+            else:
+                ws = w2d
+            w_sea_all.append(ws)
+
+        basis_cat = np.concatenate(bases, axis=0)
+        coeffs = np.zeros((C_STATE, 5), dtype=np.float64)
+        stds = np.ones(C_STATE, dtype=np.float64)
+        min_std_floor = {
+            "T": 0.5, "u": 0.5, "v": 0.5, "qv": 0.05, "qc": 0.02, "qr": 0.02,
+            "ps": 50.0, "t2m": 0.5, "q2m": 0.05, "u10": 0.5, "v10": 0.5, "sst": 0.25,
+        }
+
+        n_dom = float(len(state_batches))
+        for spec_c in STATE_CHANNELS:
+            c = spec_c.index
+            if spec_c.transform == "log1p_zscore":
+                dom_means = []
+                for d_idx, st_b in enumerate(state_batches):
+                    w_eff = w_sea_all[d_idx] if spec_c.var_name == "sst" else w_all[d_idx]
+                    y = np.log1p(np.clip(np.asarray(st_b[:, c, :, :], dtype=np.float64), 0.0, spec_c.max_val) / spec_c.log_scale)
+                    y_safe = np.where(np.isfinite(y), y, 0.0)
+                    dom_means.append(float(np.sum(np.mean(y_safe, axis=0) * w_eff)))
+                mu = float(np.mean(dom_means))
+                dom_vars = []
+                for d_idx, st_b in enumerate(state_batches):
+                    w_eff = w_sea_all[d_idx] if spec_c.var_name == "sst" else w_all[d_idx]
+                    y = np.log1p(np.clip(np.asarray(st_b[:, c, :, :], dtype=np.float64), 0.0, spec_c.max_val) / spec_c.log_scale)
+                    y_safe = np.where(np.isfinite(y), y, mu)
+                    dom_vars.append(float(np.sum(np.mean((y_safe - mu) ** 2, axis=0) * w_eff)))
+                coeffs[c, 0] = mu
+                stds[c] = max(math.sqrt(max(float(np.mean(dom_vars)), 0.0)), min_std_floor.get(spec_c.var_name, 0.05))
+            else:
+                ts_means = []
+                row_weights = []
+                for d_idx, st_b in enumerate(state_batches):
+                    w_eff = w_sea_all[d_idx] if spec_c.var_name == "sst" else w_all[d_idx]
+                    ch_data = np.asarray(st_b[:, c, :, :], dtype=np.float64)
+                    finite = np.isfinite(ch_data)
+                    ch_safe = ch_data if np.all(finite) else np.where(finite, ch_data, float(np.nanmedian(ch_data)))
+                    ts_m = np.tensordot(ch_safe, w_eff, axes=([1, 2], [0, 1]))
+                    ts_means.append(ts_m)
+                    # Equal weight per domain in weighted OLS regression
+                    row_weights.append(np.full(len(ts_m), 1.0 / (n_dom * len(ts_m)), dtype=np.float64))
+                y_cat = np.concatenate(ts_means, axis=0)
+                rw = np.sqrt(np.concatenate(row_weights, axis=0))[:, None]
+                beta, _, _, _ = np.linalg.lstsq(basis_cat * rw, y_cat * rw[:, 0], rcond=None)
+                dom_vars = []
+                off = 0
+                for d_idx, st_b in enumerate(state_batches):
+                    n_d = len(ep_list[d_idx])
+                    w_eff = w_sea_all[d_idx] if spec_c.var_name == "sst" else w_all[d_idx]
+                    ch_data = np.asarray(st_b[:, c, :, :], dtype=np.float64)
+                    finite = np.isfinite(ch_data)
+                    ch_safe = ch_data if np.all(finite) else np.where(finite, ch_data, float(np.nanmedian(ch_data)))
+                    clim_t = bases[d_idx] @ beta
+                    anom = ch_safe - clim_t[:, None, None]
+                    dom_vars.append(float(np.sum(np.mean(anom * anom, axis=0) * w_eff)))
+                    off += n_d
+                coeffs[c] = beta
+                stds[c] = max(math.sqrt(max(float(np.mean(dom_vars)), 0.0)), min_std_floor.get(spec_c.var_name, 0.2))
+
+        self.domain_family = "unified"
+        self.coeffs_seasonal = coeffs
+        self.std = stds
+        self.fit_start_utc = epoch_to_iso(int(min_ep or 0))
+        self.fit_end_utc = epoch_to_iso(int(max_ep or 0))
+        self.n_train_samples = int(total_samples)
         return self
 
     def mean_per_sample(self, epochs_s: np.ndarray | Sequence[float]) -> np.ndarray:

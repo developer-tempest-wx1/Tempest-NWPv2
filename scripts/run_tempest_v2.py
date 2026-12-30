@@ -7,6 +7,7 @@ import datetime
 import gc
 import json
 import logging
+import os
 import sys
 import time
 from pathlib import Path
@@ -65,6 +66,16 @@ from tempest_v2.verification import (  # noqa: E402
     run_domain_3dvar,
     verify_against_stations,
 )
+
+
+def _grib_valid_time(path):
+    import eccodes as ec
+
+    with open(path, "rb") as f:
+        h = ec.codes_grib_new_from_file(f)
+        date, hour = ec.codes_get(h, "validityDate"), ec.codes_get(h, "validityTime") // 100
+        ec.codes_release(h)
+    return datetime.datetime.strptime(f"{date}{hour:02d}", "%Y%m%d%H").replace(tzinfo=datetime.timezone.utc)
 
 
 def main() -> None:
@@ -181,12 +192,20 @@ def main() -> None:
     parser.add_argument("--d2-restart-in", type=Path, default=None, help="Optional D2 WX-1 restart file for warm-start cycling")
     parser.add_argument("--osisaf-wx1", type=Path, default=None, help="Optional OSI-SAF sea-ice WX-1 observation file")
     parser.add_argument("--obs-dir", type=Path, default=PROJECT_ROOT / "data" / "observations")
+    parser.add_argument("--da-window", type=float, default=6.0, help="4D-Var: venster [h] vanaf de analysetijd")
+    parser.add_argument("--da-slot", type=float, default=60.0, help="4D-Var: tijdslot [min]")
+    parser.add_argument("--da-iterations", type=int, default=25, help="Maximaal aantal CG-iteraties")
+    parser.add_argument("--da-tlm", choices=["full", "advection"], default="full", help="4D-Var lineair model")
+    parser.add_argument("--da-trajectory", choices=["tempest", "advection"], default="tempest",
+                        help="4D-Var achtergrondbaan: Tempest-forecast met volle fysica, of alleen advectie")
+    parser.add_argument("--da-hours", type=float, default=6.0, help="Observatievenster +/- uren")
+    parser.add_argument("--atms", action="store_true", help="ATMS-profielen aanmaken voor de DA")
     parser.add_argument("--download-live", action="store_true", help="Fetch live ECMWF/KNMI/DWD feeds before running")
     parser.add_argument("--enable-da", action="store_true", help="Assimilate KNMI + DWD station obs via Balanced 3D-Var + IAU")
     parser.add_argument(
         "--da-engine",
         type=str,
-        choices=["classical", "ai_4dvar"],
+        choices=["classical", "4dvar", "ai_4dvar"],
         default="classical",
         help="Opt-in Data Assimilation engine: classical (default 0%% AI) or ai_4dvar",
     )
@@ -285,12 +304,26 @@ def main() -> None:
         ref_utc = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=35)
         obs_target_dt = ref_utc.replace(hour=(ref_utc.hour // 3) * 3, minute=0, second=0, microsecond=0)
 
+    if args.da_engine == "4dvar":
+        os.environ["TEMPEST_4DVAR_WINDOW_H"] = str(args.da_window)
+        os.environ["TEMPEST_4DVAR_SLOT_MIN"] = str(args.da_slot)
+        os.environ["TEMPEST_4DVAR_TLM"] = args.da_tlm
+    else:
+        os.environ.pop("TEMPEST_4DVAR_WINDOW_H", None)
+
     if args.download_live:
         if args.mode != "lam_ecmwf_lbc" and args.ic_source == "ecmwf" and (sfc_grib is None or pl_grib is None):
             raw_dir = (args.runs_root / "raw_ecmwf") if args.runs_root is not None else (args.outdir / "raw_ecmwf")
             sfc_grib, pl_grib, _ = download_ecmwf_cold_start(
                 step=0, prefer_0p1=False, output_dir=raw_dir
             )
+        # Waarnemingen rond de analysetijd ophalen, niet rond "nu"
+        if obs_target_dt is None and args.ic_source == "ecmwf" and sfc_grib is not None and Path(sfc_grib).is_file():
+            obs_target_dt = _grib_valid_time(sfc_grib)
+        ingest_hours = args.da_hours
+        if args.da_engine == "4dvar" and obs_target_dt is not None:
+            obs_target_dt = obs_target_dt + datetime.timedelta(hours=args.da_window / 2)
+            ingest_hours = args.da_window / 2
         if args.enable_da:
             from tempest_v2.download_all_observations import run_observation_ingest_pipeline
 
@@ -305,14 +338,22 @@ def main() -> None:
             elif args.mode in ("lam_bnl_ns_de_2p5km", "lam_eu_5km"):
                 radar_target_spec = get_domain_spec(args.mode, nz=args.nz)
             else:
-                radar_target_spec = get_domain_spec("d3", nz=args.nz)
+                radar_target_spec = None if args.mode == "d1" else get_domain_spec("d3", nz=args.nz)
             obs_dir_eff, _ = run_observation_ingest_pipeline(
                 args.obs_dir,
-                da_hours=6.0,
+                da_hours=ingest_hours,
                 include_sondehub=True,
                 spec_for_radar=radar_target_spec,
                 target_time_utc=obs_target_dt,
             )
+            if args.atms and sfc_grib is not None and pl_grib is not None:
+                import subprocess
+
+                res = subprocess.run([sys.executable, str(Path(__file__).with_name("atms_radiance.py")),
+                                      "--sfc", str(sfc_grib), "--pl", str(pl_grib),
+                                      "--run-folder", str(obs_dir_eff)])
+                if res.returncode != 0:
+                    logger.warning("ATMS-stap mislukt; run gaat verder zonder ATMS")
 
     use_ocean = False if args.no_ocean_si3 else (
         True if (args.enable_ocean_si3 or args.mode in ("d1_to_d2_to_d3", "d1")) else False
@@ -650,6 +691,30 @@ def main() -> None:
 
     da_report = {}
     iau_f = None
+    os.environ.pop("TEMPEST_4DVAR_TRAJ_DIR", None)
+    if args.enable_da and args.da_engine == "4dvar" and args.da_trajectory == "tempest":
+        import shutil
+        from tempest_v2.runner import run_domain_forecast
+
+        traj_root = args.outdir / "4dvar_trajectory"
+        shutil.rmtree(traj_root, ignore_errors=True)
+        slot_h = args.da_slot / 60.0
+        hours = [slot_h * k for k in range(1, int(round(args.da_window / slot_h)) + 1)]
+        logger.info("[%s] 4D-Var: Tempest-achtergrondforecast van %.1f h", spec.name, args.da_window)
+        run_domain_forecast(
+            spec, hs_m, sstatic,
+            {k: v.copy() for k, v in state_3d.items()},
+            {k: (v.copy() if hasattr(v, "copy") else v) for k, v in surf_state.items()},
+            init_dt,
+            forecast_hours=args.da_window,
+            dt_s=dt_d1_eff if args.mode == "d1" else (args.dt_lam or 6.0),
+            output_dir=traj_root / "out",
+            output_hours=[args.da_window],
+            save_cycle_restart_hours=hours,
+            cycle_restart_dir=traj_root / "restarts",
+            include_3d_diagnostics=False,
+        )
+        os.environ["TEMPEST_4DVAR_TRAJ_DIR"] = str(traj_root / "restarts")
     if args.enable_da and obs_dir_eff.exists():
         logger.info("[%s] Loading WX-1 DA observations from %s...", spec.name, obs_dir_eff)
         obs_list, stn_rows = load_station_obs_wx1(obs_dir_eff, spec, valid_time_utc=init_dt)
@@ -667,6 +732,7 @@ def main() -> None:
                 obs_list,
                 obs_dir=obs_dir_eff,
                 compute_iau=use_iau,
+                max_iterations=args.da_iterations,
                 da_engine=args.da_engine,
                 enable_ai_qc=args.ai_qc,
                 ai_da_checkpoint=args.ai_da_checkpoint,

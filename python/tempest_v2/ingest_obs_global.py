@@ -509,9 +509,9 @@ def save_observations_wx1(
     lats = np.array([o.latitude for o in observations], dtype=np.float64)
     lons = np.array([o.longitude for o in observations], dtype=np.float64)
     pressures = np.array([o.pressure_pa if o.pressure_pa else np.nan for o in observations], dtype=np.float64)
-    temps = np.array([o.temp_k if o.temp_k else np.nan for o in observations], dtype=np.float64)
-    u_winds = np.array([o.u_wind_ms if o.u_wind_ms else np.nan for o in observations], dtype=np.float64)
-    v_winds = np.array([o.v_wind_ms if o.v_wind_ms else np.nan for o in observations], dtype=np.float64)
+    temps = np.array([o.temp_k if o.temp_k is not None else np.nan for o in observations], dtype=np.float64)
+    u_winds = np.array([o.u_wind_ms if o.u_wind_ms is not None else np.nan for o in observations], dtype=np.float64)
+    v_winds = np.array([o.v_wind_ms if o.v_wind_ms is not None else np.nan for o in observations], dtype=np.float64)
     elevations = np.array([o.elevation_m if o.elevation_m else 0.0 for o in observations], dtype=np.float32)
     times = np.array(
         [float(o.obs_time_epoch) if o.obs_time_epoch is not None else np.nan for o in observations],
@@ -541,6 +541,7 @@ def save_observations_wx1(
             ("lat", lats, "degrees_north"),
             ("lon", lons, "degrees_east"),
             ("temp", temps, "K"),
+            ("dewp", np.array([np.nan if o.dewpoint_k is None else o.dewpoint_k for o in observations]), "K"),
             ("u_wind", u_winds, "m/s"),
             ("v_wind", v_winds, "m/s"),
             ("elev", elevations, "m"),

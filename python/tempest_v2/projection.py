@@ -296,12 +296,14 @@ LAM_DOMAIN_DEFAULT_DT_S: Dict[str, float] = {
     "lam_brabant_biesbosch_50m": 0.25,
     "lam_eu_5km": 15.0,
     "d3_nl_2p5km": 12.0,
+    "lam_nl_1p5km": 6.0,
     "d3_benelux_de_2p5km": 12.0,
     "d3_benelux_de_1p5km": 6.0,
     "d2_eu_lcc": 20.0,
 }
 
 LAM_DOMAIN_DEFAULT_PHYSICS_EVERY: Dict[str, int] = {
+    "lam_nl_1p5km": 5,
     "lam_bnl_ns_de_2p5km": 3,
     "lam_bnl_ns_de_fr_500m": 10,
     "lam_bnl_500m_fast": 10,
@@ -427,6 +429,13 @@ def _get_domain_spec_preset(
             vertical=vgrid,
             center_lat_deg=52.10,
             center_lon_deg=5.15,
+        )
+
+    if key == "lam_nl_1p5km":
+        proj = LCCProjection(lat1_deg=50.0, lat2_deg=55.5, lat0_deg=52.1, lon0_deg=5.15)
+        return _make_lcc_domain(
+            "lam_nl_1p5km", ny=288, nx=288, dx_m=1500.0, projection=proj, vertical=vgrid,
+            center_lat_deg=52.10, center_lon_deg=5.15,
         )
 
     if key in ("lam_bnl_500m_fast", "lam_500m_fast", "nl_500m"):

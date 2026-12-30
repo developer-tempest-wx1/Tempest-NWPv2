@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import datetime
+import math
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple
 
@@ -330,8 +331,10 @@ class NemoSi3GPUSolver:
         *,
         osisaf_wx1_path: Optional[Path | str] = None,
         obs_dir: Optional[Path | str] = None,
+        valid_time_utc: Optional[datetime.datetime] = None,
     ) -> Dict[str, np.ndarray]:
-        """Construct balanced 3D ocean T/S stratification + 5-cat SI3 ice from surface IC, Argo 3D CTD & OSI-SAF."""
+        """Construct balanced 3D ocean T/S/U/V + SSH stratification + 5-cat SI3 ice from surface IC, Argo 3D CTD/ADCP, CMEMS buoys/HF-radar & OSI-SAF."""
+        from tempest_v2.ingest_marine import DEFAULT_ARGO_DEPTHS_M
         from tempest_v2.verification import _read_obs_prefix
 
         st = self.empty_state()
@@ -361,56 +364,157 @@ class NemoSi3GPUSolver:
             st["avm"][k] = np.where(wet, 1.2e-4, 0.0).astype(np.float32)
             st["avt"][k] = np.where(wet, 1.2e-5, 0.0).astype(np.float32)
 
-        # Assimilate 3D Argo float CTD (T, S) profiles when present in obs_dir or osisaf_wx1_path parent
+        def _haversine_grid_km(p_lat: float, p_lon: float) -> np.ndarray:
+            dlat_r = np.radians(lat - float(p_lat))
+            dlon_r = np.radians(((lon - float(p_lon) + 180.0) % 360.0) - 180.0) * np.cos(
+                np.radians(0.5 * (lat + float(p_lat)))
+            )
+            return 6371.0 * np.hypot(dlat_r, dlon_r)
+
+        # Assimilate 3D Argo / Deep-Argo / ADCP profiles (T, S, u_oce, v_oce) when present
         argo_root = Path(obs_dir) if obs_dir is not None else (Path(osisaf_wx1_path).parent if osisaf_wx1_path is not None else None)
         if argo_root is not None and argo_root.exists():
             argo = _read_obs_prefix(argo_root, "argo_ocean_profiles")
-            if argo is not None and "temp" in argo and "salinity" in argo:
+            if argo is not None and "lat" in argo and "lon" in argo:
                 a_lat = np.asarray(argo["lat"], dtype=np.float64)
                 a_lon = np.asarray(argo["lon"], dtype=np.float64)
-                a_t = np.asarray(argo["temp"], dtype=np.float64)
-                a_s = np.asarray(argo["salinity"], dtype=np.float64)
-                a_z = np.asarray(
-                    argo.get(
-                        "depths",
-                        argo.get(
-                            "depth",
-                            np.array([5.0, 15.0, 25.0, 40.0, 60.0, 80.0, 100.0, 130.0, 170.0, 220.0, 280.0, 360.0, 460.0, 600.0, 800.0, 1050.0, 1300.0, 1550.0, 1800.0, 2000.0]),
-                        ),
-                    ),
-                    dtype=np.float64,
-                )
-                if a_t.ndim == 2 and a_s.ndim == 2 and len(a_lat) == a_t.shape[0] and len(a_z) == a_t.shape[1]:
-                    for idx_a in range(len(a_lat)):
+                a_t = np.asarray(argo["temp"], dtype=np.float64) if "temp" in argo else None
+                a_s = np.asarray(argo["salinity"], dtype=np.float64) if "salinity" in argo else None
+                a_u = np.asarray(argo["u_oce"], dtype=np.float64) if "u_oce" in argo else None
+                a_v = np.asarray(argo["v_oce"], dtype=np.float64) if "v_oce" in argo else None
+
+                a_z_raw = argo.get("depths", argo.get("depth"))
+                if a_z_raw is None:
+                    for cand_d in (argo_root / "marine" / "argo_ocean_depths.wx1", argo_root / "argo_ocean_depths.wx1"):
+                        if cand_d.is_file():
+                            with wx1.open_dataset(cand_d) as dds:
+                                dk = next((k for k in ("depth", "depths") if k in dds), next(iter(dds.data_vars), None))
+                                if dk is not None:
+                                    a_z_raw = np.asarray(dds[dk].values, dtype=np.float64)
+                            break
+                if a_z_raw is None:
+                    a_z_raw = DEFAULT_ARGO_DEPTHS_M
+                a_z = np.asarray(a_z_raw, dtype=np.float64)
+                n_a = len(a_lat)
+
+                def _valid_2d(arr: Optional[np.ndarray]) -> bool:
+                    return arr is not None and arr.ndim == 2 and arr.shape[0] == n_a and arr.shape[1] == len(a_z)
+
+                has_ts = _valid_2d(a_t) and _valid_2d(a_s)
+                has_uv = _valid_2d(a_u) and _valid_2d(a_v)
+
+                if has_ts or has_uv:
+                    for idx_a in range(n_a):
                         if not (np.isfinite(a_lat[idx_a]) and np.isfinite(a_lon[idx_a])):
                             continue
-                        dlat_r = np.radians(lat - float(a_lat[idx_a]))
-                        dlon_r = np.radians(((lon - float(a_lon[idx_a]) + 180.0) % 360.0) - 180.0) * np.cos(np.radians(0.5 * (lat + float(a_lat[idx_a]))))
-                        dist_km = 6371.0 * np.hypot(dlat_r, dlon_r)
-                        w_h = np.where(wet & (dist_km < 350.0), 0.75 * np.exp(-0.5 * (dist_km / 150.0) ** 2), 0.0)
-                        if not np.any(w_h > 1e-3):
+                        dist_km = _haversine_grid_km(float(a_lat[idx_a]), float(a_lon[idx_a]))
+                        w_h_ts = np.where(wet & (dist_km < 350.0), 0.75 * np.exp(-0.5 * (dist_km / 150.0) ** 2), 0.0)
+                        if not np.any(w_h_ts > 1e-3):
                             continue
-                        ft = np.isfinite(a_t[idx_a])
-                        if np.any(ft):
-                            zt_f = a_z[ft]
-                            t_prof = np.interp(z_t, zt_f, a_t[idx_a][ft], left=float(a_t[idx_a][ft][0]), right=float(a_t[idx_a][ft][-1]))
-                            t_prof = np.where(z_t <= float(zt_f[-1]) + 25.0, t_prof, np.nan)
-                        else:
-                            t_prof = np.full_like(z_t, np.nan)
-                        fs = np.isfinite(a_s[idx_a])
-                        if np.any(fs):
-                            zs_f = a_z[fs]
-                            s_prof = np.interp(z_t, zs_f, a_s[idx_a][fs], left=float(a_s[idx_a][fs][0]), right=float(a_s[idx_a][fs][-1]))
-                            s_prof = np.where(z_t <= float(zs_f[-1]) + 25.0, s_prof, np.nan)
-                        else:
-                            s_prof = np.full_like(z_t, np.nan)
-                        for k in range(self.nz):
-                            if np.isfinite(t_prof[k]) and 271.0 <= t_prof[k] <= 310.0:
-                                active_k = wet & (z_w[k] < self.bathy_m)
-                                st["temp_k"][k] = np.where(active_k, (1.0 - w_h) * st["temp_k"][k] + w_h * t_prof[k], 0.0).astype(np.float32)
-                            if np.isfinite(s_prof[k]) and 2.0 <= s_prof[k] <= 42.0:
-                                active_k = wet & (z_w[k] < self.bathy_m)
-                                st["sal_psu"][k] = np.where(active_k, (1.0 - w_h) * st["sal_psu"][k] + w_h * s_prof[k], 0.0).astype(np.float32)
+
+                        if has_ts:
+                            assert a_t is not None and a_s is not None
+                            ft = np.isfinite(a_t[idx_a])
+                            if np.any(ft):
+                                zt_f = a_z[ft]
+                                t_prof = np.interp(z_t, zt_f, a_t[idx_a][ft], left=float(a_t[idx_a][ft][0]), right=float(a_t[idx_a][ft][-1]))
+                                t_prof = np.where(z_t <= float(zt_f[-1]) + 25.0, t_prof, np.nan)
+                            else:
+                                t_prof = np.full_like(z_t, np.nan)
+                            fs = np.isfinite(a_s[idx_a])
+                            if np.any(fs):
+                                zs_f = a_z[fs]
+                                s_prof = np.interp(z_t, zs_f, a_s[idx_a][fs], left=float(a_s[idx_a][fs][0]), right=float(a_s[idx_a][fs][-1]))
+                                s_prof = np.where(z_t <= float(zs_f[-1]) + 25.0, s_prof, np.nan)
+                            else:
+                                s_prof = np.full_like(z_t, np.nan)
+                            for k in range(self.nz):
+                                if np.isfinite(t_prof[k]) and 271.0 <= t_prof[k] <= 310.0:
+                                    active_k = wet & (z_w[k] < self.bathy_m)
+                                    st["temp_k"][k] = np.where(active_k, (1.0 - w_h_ts) * st["temp_k"][k] + w_h_ts * t_prof[k], 0.0).astype(np.float32)
+                                if np.isfinite(s_prof[k]) and 2.0 <= s_prof[k] <= 42.0:
+                                    active_k = wet & (z_w[k] < self.bathy_m)
+                                    st["sal_psu"][k] = np.where(active_k, (1.0 - w_h_ts) * st["sal_psu"][k] + w_h_ts * s_prof[k], 0.0).astype(np.float32)
+
+                        if has_uv:
+                            assert a_u is not None and a_v is not None
+                            fu = np.isfinite(a_u[idx_a]) & np.isfinite(a_v[idx_a])
+                            if np.any(fu):
+                                zu_f = a_z[fu]
+                                u_prof = np.interp(z_t, zu_f, a_u[idx_a][fu], left=float(a_u[idx_a][fu][0]), right=float(a_u[idx_a][fu][-1]))
+                                v_prof = np.interp(z_t, zu_f, a_v[idx_a][fu], left=float(a_v[idx_a][fu][0]), right=float(a_v[idx_a][fu][-1]))
+                                valid_z = z_t <= float(zu_f[-1]) + 15.0
+                                u_prof = np.where(valid_z, np.clip(u_prof, -2.5, 2.5), np.nan)
+                                v_prof = np.where(valid_z, np.clip(v_prof, -2.5, 2.5), np.nan)
+                                w_h_uv = np.where(wet & (dist_km < 350.0), 0.65 * np.exp(-0.5 * (dist_km / 150.0) ** 2), 0.0)
+                                for k in range(self.nz):
+                                    if np.isfinite(u_prof[k]) and np.isfinite(v_prof[k]):
+                                        active_k = wet & (z_w[k] < self.bathy_m)
+                                        st["u_oce"][k] = np.where(active_k, (1.0 - w_h_uv) * st["u_oce"][k] + w_h_uv * u_prof[k], 0.0).astype(np.float32)
+                                        st["v_oce"][k] = np.where(active_k, (1.0 - w_h_uv) * st["v_oce"][k] + w_h_uv * v_prof[k], 0.0).astype(np.float32)
+
+            # Assimilate HF-radar / buoy surface ocean currents and fresh MSL-referenced SSH (SLEV)
+            buoy = _read_obs_prefix(argo_root, "marine_buoy_obs")
+            if buoy is not None and "lat" in buoy and "lon" in buoy:
+                b_lat = np.asarray(buoy["lat"], dtype=np.float64)
+                b_lon = np.asarray(buoy["lon"], dtype=np.float64)
+                b_u = np.asarray(buoy["u_oce"], dtype=np.float64) if "u_oce" in buoy else None
+                b_v = np.asarray(buoy["v_oce"], dtype=np.float64) if "v_oce" in buoy else None
+                b_ssh = np.asarray(buoy["ssh"], dtype=np.float64) if "ssh" in buoy else None
+                b_time = np.asarray(buoy["time"], dtype=np.float64) if "time" in buoy else None
+                ref_ts = (
+                    (valid_time_utc.replace(tzinfo=datetime.timezone.utc) if valid_time_utc.tzinfo is None else valid_time_utc.astimezone(datetime.timezone.utc)).timestamp()
+                    if valid_time_utc is not None
+                    else None
+                )
+                for idx_b in range(len(b_lat)):
+                    la_b, lo_b = float(b_lat[idx_b]), float(b_lon[idx_b])
+                    if not (math.isfinite(la_b) and math.isfinite(lo_b)):
+                        continue
+                    has_cur_b = b_u is not None and b_v is not None and math.isfinite(float(b_u[idx_b])) and math.isfinite(float(b_v[idx_b]))
+                    has_ssh_b = b_ssh is not None and math.isfinite(float(b_ssh[idx_b])) and abs(float(b_ssh[idx_b])) <= 2.5
+                    if not (has_cur_b or has_ssh_b):
+                        continue
+                    dist_km = _haversine_grid_km(la_b, lo_b)
+
+                    if has_cur_b:
+                        assert b_u is not None and b_v is not None
+                        ub_val, vb_val = float(b_u[idx_b]), float(b_v[idx_b])
+                        if math.hypot(ub_val, vb_val) <= 2.5:
+                            w_cur = np.where(wet & (dist_km < 150.0), 0.55 * np.exp(-0.5 * (dist_km / 60.0) ** 2), 0.0)
+                            if np.any(w_cur > 1e-3):
+                                for k in range(self.nz):
+                                    if z_t[k] > 35.0:
+                                        break
+                                    wk = w_cur * math.exp(-float(z_t[k]) / 25.0)
+                                    active_k = wet & (z_w[k] < self.bathy_m)
+                                    st["u_oce"][k] = np.where(active_k, (1.0 - wk) * st["u_oce"][k] + wk * ub_val, 0.0).astype(np.float32)
+                                    st["v_oce"][k] = np.where(active_k, (1.0 - wk) * st["v_oce"][k] + wk * vb_val, 0.0).astype(np.float32)
+
+                    if has_ssh_b:
+                        assert b_ssh is not None
+                        fresh_ssh = True
+                        if ref_ts is not None and b_time is not None and math.isfinite(float(b_time[idx_b])) and float(b_time[idx_b]) > 1e8:
+                            fresh_ssh = abs(float(b_time[idx_b]) - ref_ts) <= 3.0 * 3600.0
+                        if fresh_ssh:
+                            w_ssh = np.where(wet & (dist_km < 200.0), 0.50 * np.exp(-0.5 * (dist_km / 80.0) ** 2), 0.0)
+                            if np.any(w_ssh > 1e-3):
+                                st["ssh"] = np.where(wet, (1.0 - w_ssh) * st["ssh"] + w_ssh * float(b_ssh[idx_b]), 0.0).astype(np.float64)
+
+                # Depth-averaged barotropic velocity consistent with assimilated 3D currents + bounded SSH
+                dz_col = np.zeros_like(lat, dtype=np.float64)
+                u_int = np.zeros_like(lat, dtype=np.float64)
+                v_int = np.zeros_like(lat, dtype=np.float64)
+                for k in range(self.nz):
+                    active_k = wet & (z_w[k] < self.bathy_m)
+                    dz_k = np.where(active_k, np.minimum(float(self.dz_m[k]), np.maximum(0.0, self.bathy_m - z_w[k])), 0.0)
+                    dz_col += dz_k
+                    u_int += st["u_oce"][k].astype(np.float64) * dz_k
+                    v_int += st["v_oce"][k].astype(np.float64) * dz_k
+                safe_dz = np.where(dz_col > 1e-3, dz_col, 1.0)
+                st["ub"] = np.where(wet & (dz_col > 1e-3), u_int / safe_dz, 0.0).astype(np.float32)
+                st["vb"] = np.where(wet & (dz_col > 1e-3), v_int / safe_dz, 0.0).astype(np.float32)
+                st["ssh"] = np.where(wet, np.clip(st["ssh"], -2.0, 2.0), 0.0).astype(np.float64)
 
         # Determine initial sea-ice fraction & thickness (OSI-SAF WX-1 -> surf_state -> thermal fallback)
         sic = np.asarray(surf_state.get("sea_ice_frac", np.zeros((self.ny, self.nx), dtype=np.float32)), dtype=np.float64)

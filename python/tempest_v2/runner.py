@@ -671,7 +671,7 @@ def run_domain_forecast(
             if not loaded_oce:
                 logger.info("[%s] Initializing coupled NEMO 5.0.2 + SI3 (%d z-levels)...", spec.name, int(ocean_nz))
                 cur_oce_state = ocean_solver.init_from_atmosphere_and_osisaf(
-                    cur_surf, osisaf_wx1_path=osisaf_wx1_path, obs_dir=obs_dir
+                    cur_surf, osisaf_wx1_path=osisaf_wx1_path, obs_dir=obs_dir, valid_time_utc=init_dt
                 )
             ocean_solver.upload_state(cur_oce_state)
             cur_surf = ocean_solver.couple_to_surface_state(cur_oce_state, cur_surf)

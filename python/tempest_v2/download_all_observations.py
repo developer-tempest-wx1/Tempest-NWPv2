@@ -48,6 +48,14 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 logger = logging.getLogger("tempest_v2.download_all_observations")
 
 
+def _sonde_lookback(target, da_hours: float) -> float:
+    """Kijk ver genoeg terug om het venster rond een eerdere analysetijd te dekken (API: 3/6/12h)."""
+    if target is None:
+        return 3.0
+    age = (datetime.datetime.now(datetime.timezone.utc) - target).total_seconds() / 3600.0 + da_hours
+    return 3.0 if age <= 3 else 6.0 if age <= 6 else 12.0
+
+
 def download_all_observations(
     da_hours: float = 6.0,
     base_dir: Optional[Path] = None,
@@ -115,8 +123,21 @@ def run_observation_ingest_pipeline(
 
     # 1. Surface Feeds (sfc/)
     print("[1/4] Ingesting Official Surface Weather Observations (sfc/)...")
+    # Bij 4D-Var: alle uren in het venster
+    from tempest_v2.da.var4d import window_from_env
+    from tempest_v2.ingest_history import fetch_iem_metars, hourly, ingest_knmi_window
+
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    mid = target_time_utc or now_utc
+    half = datetime.timedelta(hours=da_hours if window_from_env() else 0)
+    hist_start, hist_end = mid - half, mid + half
+    use_history = window_from_env() is not None or (now_utc - mid).total_seconds() > 2700
+
     try:
-        knmi_count = ingest_knmi_observations(sfc_dir, da_hours=da_hours, target_time_utc=target_time_utc)
+        if window_from_env():
+            knmi_count = ingest_knmi_window(sfc_dir, hist_start, hist_end)
+        else:
+            knmi_count = ingest_knmi_observations(sfc_dir, da_hours=da_hours, target_time_utc=target_time_utc)
         counts["knmi_sfc"] = knmi_count
     except Exception as e:
         logger.warning("KNMI ingest notice: %s", e)
@@ -134,7 +155,13 @@ def run_observation_ingest_pipeline(
     try:
         from tempest_v2.ingest_obs_global import fetch_global_metars, save_observations_wx1
         print("  - Fetching 5,000+ real-time worldwide METAR airport weather reports...")
-        metars = fetch_global_metars(target_time_utc=target_time_utc, domain_bbox=domain_bbox)
+        metars = []
+        if use_history:
+            try:
+                metars = fetch_iem_metars(hist_start, hist_end, domain_bbox)
+            except Exception as e:
+                logger.warning("IEM METAR-archief mislukt: %s", e)
+        metars = metars or fetch_global_metars(target_time_utc=target_time_utc, domain_bbox=domain_bbox)
         if metars:
             metar_out = sfc_dir / "global_metars.wx1"
             save_observations_wx1(metars, metar_out)
@@ -144,6 +171,17 @@ def run_observation_ingest_pipeline(
     except Exception as e:
         logger.warning("METAR ingest notice: %s", e)
         counts["global_metars"] = 0
+
+    try:
+        from tempest_v2.ingest_citizen import ingest_citizen
+        from tempest_v2.ingest_obs_global import fetch_global_metars as _ref
+        counts["citizen_superobs"] = ingest_citizen(
+            sfc_dir, official=_ref(target_time_utc=target_time_utc, domain_bbox=domain_bbox),
+            domain_bbox=domain_bbox, target_time_utc=target_time_utc,
+            times=list(hourly(hist_start, hist_end)) if window_from_env() else None)
+    except Exception as e:
+        logger.warning("Citizen ingest notice: %s", e)
+        counts["citizen_superobs"] = 0
 
     # 1d. WMO WIS2 (Global Broker -> Global Cache), worldwide SYNOP/SHIP/BUOY BUFR
     try:
@@ -178,7 +216,7 @@ def run_observation_ingest_pipeline(
             try:
                 from tempest_v2.ingest_sondehub import ingest_sondehub_soundings
                 print("  - No completed live SondeHub product found; using REST batch fallback...")
-                sondehub_count = ingest_sondehub_soundings(upperair_dir, da_hours=min(da_hours, 3.0), max_sondes=100)
+                sondehub_count = ingest_sondehub_soundings(upperair_dir, da_hours=_sonde_lookback(target_time_utc, da_hours), max_sondes=300)
                 counts["sondehub_levels"] = sondehub_count
             except Exception as e:
                 logger.warning("SondeHub ingest notice: %s", e)
@@ -186,6 +224,16 @@ def run_observation_ingest_pipeline(
     else:
         print("  - SondeHub telemetry disabled (--no-sondehub). Skipping SondeHub soundings.")
         counts["sondehub_levels"] = 0
+
+    # 2a. COSMIC-2 GNSS-radio-occultatie
+    try:
+        from tempest_v2.ingest_cosmic2 import ingest_cosmic2
+        mid = target_time_utc or datetime.datetime.now(datetime.timezone.utc)
+        span = datetime.timedelta(hours=da_hours)
+        counts["gnssro_levels"] = ingest_cosmic2(upperair_dir, mid - span, mid + span)
+    except Exception as e:
+        logger.warning("COSMIC-2 ingest notice: %s", e)
+        counts["gnssro_levels"] = 0
 
     # 2b. E-GVAP Ground GNSS Zenith Total Delay (ZTD) network across Europe
     print("  - Ingesting European E-GVAP / EUREF GNSS Zenith Total Delay (ZTD) network...")

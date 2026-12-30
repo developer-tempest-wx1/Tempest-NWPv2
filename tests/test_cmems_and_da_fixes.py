@@ -353,3 +353,206 @@ def test_huber_varqc_suppresses_gross_outlier_relative_to_l2():
     err_l2 = abs(float(res_l2.analysis_increments["ps"][jc, ic]))
     err_huber = abs(float(res_huber.analysis_increments["ps"][jc, ic]))
     assert err_huber < 0.70 * err_l2
+
+
+class CoordinatesOutOfDatasetBounds(Exception):
+    pass
+
+
+def test_cmems_bounds_clamp_and_ocean_lag_fallback(monkeypatch, tmp_path):
+    """Verify CMEMS 013_030 clamps short NRT lag, fetches ocean-only SST+profiles up to 96h lag, and rejects >96h lag."""
+    import tempest_v2.ingest_marine as im
+
+    spec = get_domain_spec("d3", nz=16)
+    c_lat = float(spec.lat2d[spec.ny // 2, spec.nx // 2])
+    c_lon = float(spec.lon2d[spec.ny // 2, spec.nx // 2])
+
+    monkeypatch.setattr(im, "fetch_ndbc_buoys", lambda: [])
+    monkeypatch.setattr(im, "fetch_noaa_dart_buoys", lambda max_buoys=45: [])
+    monkeypatch.setattr(
+        im,
+        "fetch_coriolis_argo_daily_profiles",
+        lambda *args, **kwargs: (
+            np.array([], dtype=np.float64),
+            np.array([], dtype=np.float64),
+            np.zeros((0, len(DEFAULT_ARGO_DEPTHS_M))),
+            np.zeros((0, len(DEFAULT_ARGO_DEPTHS_M))),
+        ),
+    )
+
+    # Case 1: Partial overlap (end_datetime 45 min beyond ds_max) -> clamps end_datetime and keeps atm+ocean
+    ref_1 = datetime.datetime(2026, 12, 8, 12, 0, tzinfo=datetime.timezone.utc)
+    ds_max_1 = "2026-12-08 11:45:00+00:00"
+    calls_1: list[dict] = []
+
+    def _read_partial(**kwargs):
+        calls_1.append(kwargs)
+        if kwargs["end_datetime"] > "2026-12-08T11:45:00":
+            raise CoordinatesOutOfDatasetBounds(
+                f"Some of your subset selection [{kwargs['start_datetime']}, {kwargs['end_datetime']}] "
+                f"for the time dimension exceed the dataset coordinates [2026-11-07 00:00:00+00:00, {ds_max_1}]"
+            )
+        return pd.DataFrame([
+            {"variable": "TEMP", "platform_id": "6200086", "platform_type": "MO", "time": "2026-12-08T11:30:00Z", "longitude": c_lon, "latitude": c_lat, "depth": 0.0, "value": 9.2, "value_qc": 1},
+            {"variable": "ATMS", "platform_id": "6200086", "platform_type": "MO", "time": "2026-12-08T11:30:00Z", "longitude": c_lon, "latitude": c_lat, "depth": 0.0, "value": 1018.0, "value_qc": 1},
+        ])
+
+    monkeypatch.setitem(sys.modules, "copernicusmarine", types.SimpleNamespace(read_dataframe=_read_partial))
+    buoys_1, _, meta_1 = im.fetch_copernicus_marine_insitu(
+        target_time_utc=ref_1,
+        domain_bbox=(c_lat - 2.0, c_lat + 2.0, c_lon - 2.0, c_lon + 2.0),
+        da_hours=3.0,
+    )
+    assert len(calls_1) == 2
+    assert calls_1[1]["end_datetime"] == "2026-12-08T11:45:00"
+    assert meta_1["cmems_ocean_only"] == 0
+    assert len(buoys_1) == 1 and buoys_1[0]["sst_k"] is not None and buoys_1[0]["pressure_pa"] == pytest.approx(101800.0)
+
+    # Case 2: 30h lag -> retries with ocean-only ["TEMP", "PSAL"], skips stale atm, and DA assimilates SST with age variance
+    ref_2 = datetime.datetime(2026, 12, 8, 21, 30, tzinfo=datetime.timezone.utc)
+    ds_max_2 = "2026-12-07 15:18:00+00:00"
+    calls_2: list[dict] = []
+
+    def _read_30h_lag(**kwargs):
+        calls_2.append(kwargs)
+        if kwargs["end_datetime"] > "2026-12-07T15:18:00":
+            raise CoordinatesOutOfDatasetBounds(
+                f"Some of your subset selection [{kwargs['start_datetime']}, {kwargs['end_datetime']}] "
+                f"for the time dimension exceed the dataset coordinates [2026-11-07 00:00:00+00:00, {ds_max_2}]"
+            )
+        return pd.DataFrame([
+            {"variable": "TEMP", "platform_id": "6200086", "platform_type": "MO", "time": "2026-12-07T15:00:00Z", "longitude": c_lon, "latitude": c_lat, "depth": 0.0, "value": 8.8, "value_qc": 1},
+            {"variable": "TEMP", "platform_id": "6200086", "platform_type": "MO", "time": "2026-12-07T15:00:00Z", "longitude": c_lon, "latitude": c_lat, "depth": 20.0, "value": 8.6, "value_qc": 1},
+            {"variable": "PSAL", "platform_id": "6200086", "platform_type": "MO", "time": "2026-12-07T15:00:00Z", "longitude": c_lon, "latitude": c_lat, "depth": 0.0, "value": 34.5, "value_qc": 1},
+            {"variable": "PSAL", "platform_id": "6200086", "platform_type": "MO", "time": "2026-12-07T15:00:00Z", "longitude": c_lon, "latitude": c_lat, "depth": 20.0, "value": 34.6, "value_qc": 1},
+            {"variable": "ATMS", "platform_id": "6200086", "platform_type": "MO", "time": "2026-12-07T15:00:00Z", "longitude": c_lon, "latitude": c_lat, "depth": 0.0, "value": 995.0, "value_qc": 1},
+        ])
+
+    monkeypatch.setitem(sys.modules, "copernicusmarine", types.SimpleNamespace(read_dataframe=_read_30h_lag))
+    obs_root = tmp_path / "obs_30h"
+    res_2 = ingest_full_marine_observations(
+        obs_root / "marine",
+        target_time_utc=ref_2,
+        domain_bbox=(c_lat - 2.0, c_lat + 2.0, c_lon - 2.0, c_lon + 2.0),
+        da_hours=3.0,
+    )
+    assert any(c["variables"] == ["TEMP", "PSAL", "EWCT", "NSCT", "HCSP", "HCDT"] for c in calls_2)
+    assert res_2["cmems_ocean_only"] == 1
+    assert res_2["cmems_surface_platforms"] == 1
+    assert res_2["cmems_ocean_profiles"] == 1
+
+    obs_list, _ = load_station_obs_wx1(obs_root, spec, valid_time_utc=ref_2, enable_titan_qc=False)
+    marine_sst = [o for o in obs_list if o.station_id.startswith("marine_") and o.var_type == "sst"]
+    marine_atm = [o for o in obs_list if o.station_id.startswith("marine_") and o.var_type != "sst"]
+    assert len(marine_sst) == 1
+    assert abs(marine_sst[0].value - (8.8 + 273.15)) < 0.05
+    assert marine_sst[0].error_variance > 0.8**2  # age-inflated variance for ~30.5h old SST
+    assert marine_atm == []  # zero stale atmospheric variables assimilated
+
+    # Case 3: Lag > 96h -> skips cleanly and returns empty
+    ref_3 = datetime.datetime(2026, 12, 14, 0, 0, tzinfo=datetime.timezone.utc)
+    monkeypatch.setitem(
+        sys.modules,
+        "copernicusmarine",
+        types.SimpleNamespace(
+            read_dataframe=lambda **kw: (_ for _ in ()).throw(
+                CoordinatesOutOfDatasetBounds(
+                    "Some of your subset selection [2026-12-13 21:00:00+00:00, 2026-12-14 01:00:00+00:00] "
+                    "for the time dimension exceed the dataset coordinates [2026-11-07 00:00:00+00:00, 2026-12-07 15:18:00+00:00]"
+                )
+            )
+        ),
+    )
+    buoys_3, ctd_3, meta_3 = im.fetch_copernicus_marine_insitu(
+        target_time_utc=ref_3,
+        domain_bbox=(c_lat - 2.0, c_lat + 2.0, c_lon - 2.0, c_lon + 2.0),
+    )
+    assert buoys_3 == [] and len(ctd_3[0]) == 0 and meta_3["cmems_surface_platforms"] == 0
+
+
+def test_cmems_full_currents_ssh_deep_argo_and_relh_wspe(monkeypatch, tmp_path):
+    """Verify HF-radar/ADCP ocean currents, MSL SLEV SSH, RELH/WSPE/WSPN marine atm, and Deep Argo (>2000m) assimilation."""
+    import tempest_v2.ingest_marine as im
+
+    spec = get_domain_spec("d3", nz=16)
+    jc, ic = spec.ny // 2, spec.nx // 2
+    c_lat = float(spec.lat2d[jc, ic])
+    c_lon = float(spec.lon2d[jc, ic])
+    ref_dt = datetime.datetime(2026, 12, 8, 12, 0, tzinfo=datetime.timezone.utc)
+
+    rows = [
+        # Buoy with DRYT + RELH (no DEWT) and WSPE/WSPN (no WSPD/WDIR) -> qv2m + u_geo/v_geo
+        {"variable": "DRYT", "platform_id": "MET1", "platform_type": "MO", "time": "2026-12-08T12:00:00Z", "longitude": c_lon, "latitude": c_lat, "depth": 0.0, "value": 10.0, "value_qc": 1},
+        {"variable": "RELH", "platform_id": "MET1", "platform_type": "MO", "time": "2026-12-08T12:00:00Z", "longitude": c_lon, "latitude": c_lat, "depth": 0.0, "value": 85.0, "value_qc": 1},
+        {"variable": "WSPE", "platform_id": "MET1", "platform_type": "MO", "time": "2026-12-08T12:00:00Z", "longitude": c_lon, "latitude": c_lat, "depth": 0.0, "value": 8.0, "value_qc": 1},
+        {"variable": "WSPN", "platform_id": "MET1", "platform_type": "MO", "time": "2026-12-08T12:00:00Z", "longitude": c_lon, "latitude": c_lat, "depth": 0.0, "value": -6.0, "value_qc": 1},
+        # HF-radar surface ocean current (EWCT=+0.8 m/s, NSCT=-0.4 m/s)
+        {"variable": "EWCT", "platform_id": "HFR1", "platform_type": "HF", "time": "2026-12-08T12:00:00Z", "longitude": c_lon, "latitude": c_lat, "depth": 0.0, "value": 0.8, "value_qc": 1},
+        {"variable": "NSCT", "platform_id": "HFR1", "platform_type": "HF", "time": "2026-12-08T12:00:00Z", "longitude": c_lon, "latitude": c_lat, "depth": 0.0, "value": -0.4, "value_qc": 1},
+        # Tide gauge valid MSL SLEV (+0.65 m) vs port chart-datum outlier (+8.2 m -> must be rejected!)
+        {"variable": "SLEV", "platform_id": "TG_OK", "platform_type": "TG", "time": "2026-12-08T11:45:00Z", "longitude": c_lon, "latitude": c_lat, "depth": 0.0, "value": 0.65, "value_qc": 1},
+        {"variable": "SLEV", "platform_id": "TG_DATUM", "platform_type": "TG", "time": "2026-12-08T11:45:00Z", "longitude": c_lon + 0.05, "latitude": c_lat, "depth": 0.0, "value": 8.20, "value_qc": 1},
+        # Deep Argo profile down to 4600 m + ADCP currents down to 300 m
+        {"variable": "TEMP", "platform_id": "DEEP1", "platform_type": "PF", "time": "2026-12-08T10:00:00Z", "longitude": c_lon, "latitude": c_lat, "depth": 10.0, "value": 12.0, "value_qc": 1},
+        {"variable": "TEMP", "platform_id": "DEEP1", "platform_type": "PF", "time": "2026-12-08T10:00:00Z", "longitude": c_lon, "latitude": c_lat, "depth": 2500.0, "value": 2.4, "value_qc": 1},
+        {"variable": "TEMP", "platform_id": "DEEP1", "platform_type": "PF", "time": "2026-12-08T10:00:00Z", "longitude": c_lon, "latitude": c_lat, "depth": 4600.0, "value": 1.6, "value_qc": 1},
+        {"variable": "PSAL", "platform_id": "DEEP1", "platform_type": "PF", "time": "2026-12-08T10:00:00Z", "longitude": c_lon, "latitude": c_lat, "depth": 10.0, "value": 35.1, "value_qc": 1},
+        {"variable": "PSAL", "platform_id": "DEEP1", "platform_type": "PF", "time": "2026-12-08T10:00:00Z", "longitude": c_lon, "latitude": c_lat, "depth": 4600.0, "value": 34.9, "value_qc": 1},
+        {"variable": "EWCT", "platform_id": "ADCP1", "platform_type": "AD", "time": "2026-12-08T11:00:00Z", "longitude": c_lon, "latitude": c_lat, "depth": 10.0, "value": 0.5, "value_qc": 1},
+        {"variable": "EWCT", "platform_id": "ADCP1", "platform_type": "AD", "time": "2026-12-08T11:00:00Z", "longitude": c_lon, "latitude": c_lat, "depth": 300.0, "value": 0.25, "value_qc": 1},
+        {"variable": "NSCT", "platform_id": "ADCP1", "platform_type": "AD", "time": "2026-12-08T11:00:00Z", "longitude": c_lon, "latitude": c_lat, "depth": 10.0, "value": -0.2, "value_qc": 1},
+        {"variable": "NSCT", "platform_id": "ADCP1", "platform_type": "AD", "time": "2026-12-08T11:00:00Z", "longitude": c_lon, "latitude": c_lat, "depth": 300.0, "value": -0.1, "value_qc": 1},
+    ]
+    monkeypatch.setitem(sys.modules, "copernicusmarine", types.SimpleNamespace(read_dataframe=lambda **kw: pd.DataFrame(rows)))
+    monkeypatch.setattr(im, "fetch_ndbc_buoys", lambda: [])
+    monkeypatch.setattr(im, "fetch_noaa_dart_buoys", lambda max_buoys=45: [])
+    monkeypatch.setattr(
+        im,
+        "fetch_coriolis_argo_daily_profiles",
+        lambda *args, **kwargs: (
+            np.array([], dtype=np.float64),
+            np.array([], dtype=np.float64),
+            np.zeros((0, len(DEFAULT_ARGO_DEPTHS_M))),
+            np.zeros((0, len(DEFAULT_ARGO_DEPTHS_M))),
+        ),
+    )
+
+    res = ingest_full_marine_observations(
+        tmp_path / "marine",
+        target_time_utc=ref_dt,
+        domain_bbox=(c_lat - 2.0, c_lat + 2.0, c_lon - 2.0, c_lon + 2.0),
+        da_hours=3.0,
+    )
+    assert res["cmems_ocean_currents"] >= 2
+    assert res["cmems_ssh_obs"] == 1
+    assert (tmp_path / "marine" / "argo_ocean_profiles_depths.wx1").is_file()
+    assert (tmp_path / "marine" / "argo_ocean_profiles_u_oce.wx1").is_file()
+
+    # Check RELH -> qv2m and WSPE/WSPN -> u_geo/v_geo in atmospheric 3D-Var loader
+    obs_list, _ = load_station_obs_wx1(tmp_path, spec, valid_time_utc=ref_dt, enable_titan_qc=False)
+    by_vt = {o.var_type: o.value for o in obs_list if o.station_id.startswith("marine_")}
+    assert {"t2m", "qv2m", "u_geo", "v_geo"}.issubset(by_vt.keys())
+    assert abs(by_vt["u_geo"] - 8.0) < 0.2
+    assert abs(by_vt["v_geo"] - (-6.0)) < 0.2
+    assert 0.004 < by_vt["qv2m"] < 0.012
+
+    # Check NEMO deep levels (>2000m), 3D/HF currents (u_oce/v_oce/ub/vb), and bounded MSL ssh
+    deep_dz = np.array([5.0, 15.0, 40.0, 100.0, 200.0, 400.0, 700.0, 1000.0, 1200.0, 1300.0], dtype=np.float64)
+    lsm = np.zeros((spec.ny, spec.nx), dtype=np.float32)
+    bathy = np.full((spec.ny, spec.nx), 5000.0, dtype=np.float32)
+    bridge = NemoSi3GPUSolver(spec, {"lsm": lsm, "bathy_depth_m": bathy}, nz=len(deep_dz), dz_m=deep_dz)
+    surf_state = {
+        "sst_bulk": np.full((spec.ny, spec.nx), 285.0, dtype=np.float32),
+        "t2m": np.full((spec.ny, spec.nx), 285.0, dtype=np.float32),
+        "sea_ice_frac": np.zeros((spec.ny, spec.nx), dtype=np.float32),
+        "sea_ice_thick": np.zeros((spec.ny, spec.nx), dtype=np.float32),
+    }
+    ost = bridge.init_from_atmosphere_and_osisaf(surf_state, obs_dir=tmp_path, valid_time_utc=ref_dt)
+    if hasattr(bridge, "close"):
+        bridge.close()
+    assert np.all(np.isfinite(ost["temp_k"])) and np.all(np.isfinite(ost["u_oce"])) and np.all(np.isfinite(ost["ssh"]))
+    assert float(ost["u_oce"][0, jc, ic]) > 0.25 and float(ost["v_oce"][0, jc, ic]) < -0.10
+    assert float(ost["ub"][jc, ic]) > 0.0 and float(ost["vb"][jc, ic]) < 0.0
+    assert 0.10 < float(ost["ssh"][jc, ic]) < 0.70  # +0.65m assimilated; +8.2m rejected
+    # Deep level k=9 (~4310 m) must reflect Deep Argo 1.6 C (~274.75 K), pulled down from default 276 K
+    assert float(ost["temp_k"][9, jc, ic]) < 275.3

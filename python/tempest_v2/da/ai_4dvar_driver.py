@@ -29,6 +29,7 @@ import numpy as np
 from tempest_v2.da.ai_normalizer import (
     AI_PLEV_PA,
     C_STATIC,
+    C_STATIC_UNIFIED,
     C_STATE,
     CHANNEL_MAX_VALS,
     CHANNEL_MIN_VALS,
@@ -36,6 +37,8 @@ from tempest_v2.da.ai_normalizer import (
     VAR2D_IDX,
     VAR3D_SLICES,
     build_analysis_domain_spec,
+    build_dynamic_analysis_spec,
+    build_static_conditioning,
     resolve_domain_family,
 )
 from tempest_v2.da.balance import BalanceOperator
@@ -49,6 +52,7 @@ from tempest_v2.projection import GRAVITY_M_S2, KAPPA, P0_PA, R_D, DomainSpec, V
 
 logger = logging.getLogger("tempest_v2.da.ai_4dvar_driver")
 DEFAULT_AI_CKPT_ROOT = Path("/home/j_ord/AI/Tempest/ai_da_checkpoints")
+ALT_AI_CKPT_ROOT = Path("/mnt/d/AI/weer-ai/Tempest/ai_da_checkpoints")
 _LN_AI_PLEV = np.log(np.array(AI_PLEV_PA, dtype=np.float64))
 
 
@@ -56,7 +60,7 @@ def resolve_ai_da_checkpoint(
     spec_or_name: DomainSpec | str,
     explicit_path: Optional[Path | str] = None,
 ) -> Path:
-    """Resolve explicit or default `.pt` checkpoint path for AI 4D-Var DA."""
+    """Resolve explicit, unified, or legacy per-family `.pt` checkpoint path for AI 4D-Var DA."""
     if explicit_path is not None:
         p = Path(explicit_path)
         if not p.is_file():
@@ -64,13 +68,19 @@ def resolve_ai_da_checkpoint(
         return p
     name = spec_or_name.name if isinstance(spec_or_name, DomainSpec) else str(spec_or_name)
     fam = resolve_domain_family(name)
-    cand = DEFAULT_AI_CKPT_ROOT / fam / "ai_4dvar_best.pt"
-    if not cand.is_file():
-        raise FileNotFoundError(
-            f"Default AI 4D-Var checkpoint not found for domain '{name}' (family '{fam}'): {cand}. "
-            f"Train it with scripts/train_ai_da.py or pass --ai-da-checkpoint <path>."
-        )
-    return cand
+    candidates = [
+        DEFAULT_AI_CKPT_ROOT / "unified" / "ai_4dvar_best.pt",
+        ALT_AI_CKPT_ROOT / "unified" / "ai_4dvar_best.pt",
+        DEFAULT_AI_CKPT_ROOT / fam / "ai_4dvar_best.pt",
+        ALT_AI_CKPT_ROOT / fam / "ai_4dvar_best.pt",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    raise FileNotFoundError(
+        f"Default AI 4D-Var checkpoint not found for domain '{name}' (family '{fam}'): checked unified & family roots "
+        f"under {DEFAULT_AI_CKPT_ROOT} and {ALT_AI_CKPT_ROOT}. Train it with scripts/train_ai_da.py or pass --ai-da-checkpoint <path>."
+    )
 
 
 def resolve_ai_qc_checkpoint(
@@ -78,7 +88,7 @@ def resolve_ai_qc_checkpoint(
     explicit_qc_path: Optional[Path | str] = None,
     explicit_da_path: Optional[Path | str] = None,
 ) -> Path:
-    """Resolve explicit or default `.pt` checkpoint path containing AI-QC weights."""
+    """Resolve explicit, unified, or legacy per-family `.pt` checkpoint path containing AI-QC weights."""
     if explicit_qc_path is not None:
         p = Path(explicit_qc_path)
         if not p.is_file():
@@ -88,12 +98,21 @@ def resolve_ai_qc_checkpoint(
         return Path(explicit_da_path)
     name = spec_or_name.name if isinstance(spec_or_name, DomainSpec) else str(spec_or_name)
     fam = resolve_domain_family(name)
-    for fname in ("ai_qc_best.pt", "ai_4dvar_best.pt"):
-        cand = DEFAULT_AI_CKPT_ROOT / fam / fname
+    candidates = [
+        DEFAULT_AI_CKPT_ROOT / "unified" / "ai_qc_best.pt",
+        DEFAULT_AI_CKPT_ROOT / "unified" / "ai_4dvar_best.pt",
+        ALT_AI_CKPT_ROOT / "unified" / "ai_qc_best.pt",
+        ALT_AI_CKPT_ROOT / "unified" / "ai_4dvar_best.pt",
+        DEFAULT_AI_CKPT_ROOT / fam / "ai_qc_best.pt",
+        DEFAULT_AI_CKPT_ROOT / fam / "ai_4dvar_best.pt",
+        ALT_AI_CKPT_ROOT / fam / "ai_qc_best.pt",
+        ALT_AI_CKPT_ROOT / fam / "ai_4dvar_best.pt",
+    ]
+    for cand in candidates:
         if cand.is_file():
             return cand
     raise FileNotFoundError(
-        f"Default AI-QC checkpoint not found for domain '{name}' (family '{fam}') under {DEFAULT_AI_CKPT_ROOT / fam}."
+        f"Default AI-QC checkpoint not found for domain '{name}' (family '{fam}') under {DEFAULT_AI_CKPT_ROOT} or {ALT_AI_CKPT_ROOT}."
     )
 
 
@@ -479,8 +498,12 @@ def run_domain_ai_4dvar(
             if enable_ai_qc and ai_qc_checkpoint is not None:
                 qc_model, _ = load_ai_qc_model(resolve_ai_qc_checkpoint(spec, ai_qc_checkpoint, ckpt_p), device=eff_dev)
 
-        fam = resolve_domain_family(spec.name)
-        c_spec = build_analysis_domain_spec(fam, nz=spec.nz)
+        is_unified = int(getattr(ai_model, "static_channels", C_STATIC)) == C_STATIC_UNIFIED
+        if is_unified:
+            c_spec = build_dynamic_analysis_spec(spec, nz=spec.nz)
+        else:
+            fam = resolve_domain_family(spec.name)
+            c_spec = build_analysis_domain_spec(fam, nz=spec.nz)
         f2c_map = _grid_mapping(spec, c_spec)
         c2f_map = _grid_mapping(c_spec, spec)
         jy0, jy1, wy, ix0, ix1, wx = f2c_map
@@ -488,15 +511,7 @@ def run_domain_ai_4dvar(
 
         hs_c = _resample_2d(hs, jy0, jy1, wy, ix0, ix1, wx)
         lsm_c = np.clip(_resample_2d(lsm_arr, jy0, jy1, wy, ix0, ix1, wx), 0.0, 1.0)
-        static_4 = np.stack(
-            [
-                hs_c / np.float32(2000.0),
-                lsm_c,
-                np.sin(np.radians(c_spec.lat2d)).astype(np.float32),
-                np.cos(np.radians(c_spec.lat2d)).astype(np.float32),
-            ],
-            axis=0,
-        ).astype(np.float32)
+        static_in = build_static_conditioning(c_spec, hs_c, lsm_c, unified=is_unified)
 
         bg_66_t0, ctx_c = _tempest_state_to_66ch_coarse(
             c_spec,
@@ -640,10 +655,10 @@ def run_domain_ai_4dvar(
             bg_t = torch.from_numpy(bg_norm_4d).unsqueeze(0).to(eff_dev)
             inn_t = torch.from_numpy(innov_4d).unsqueeze(0).to(eff_dev)
             pre_t = torch.from_numpy(prec_4d).unsqueeze(0).to(eff_dev)
-            sta_t = torch.from_numpy(static_4).unsqueeze(0).to(eff_dev)
+            sta_t = torch.from_numpy(static_in).unsqueeze(0).to(eff_dev)
             use_amp = str(eff_dev).startswith("cuda")
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                dx_norm_t = ai_model(bg_t, inn_t, pre_t, sta_t)
+                dx_norm_t = ai_model(bg_t, inn_t, pre_t, sta_t, periodic_lon=bool(c_spec.is_periodic_lon))
             dx_norm_np = dx_norm_t.squeeze(0).detach().float().cpu().numpy()
 
         ana_norm_66 = bg_norm_4d[1] + dx_norm_np

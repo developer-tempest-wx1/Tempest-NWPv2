@@ -8,6 +8,7 @@ from __future__ import annotations
 import datetime
 import logging
 import math
+import os
 import re
 import time
 from pathlib import Path
@@ -18,6 +19,8 @@ import wx1
 
 from tempest_v2.da.balance import BalanceOperator
 from tempest_v2.da.lhn_radar import compute_lhn_tendencies
+from tempest_v2.da.var4d_dyn import LinearDynamics
+from tempest_v2.da.var4d import AdvectionModel, FourDObsOperator, window_from_env
 from tempest_v2.da.var3d import (
     RecursiveSpatialFilter,
     Var3DConfig,
@@ -33,6 +36,7 @@ from tempest_v2.projection import GRAVITY_M_S2, KAPPA, P0_PA, R_D, DomainSpec, V
 from tempest_v2.titan_qc import run_titan_buddy_check
 
 logger = logging.getLogger("tempest_v2.verification")
+MARINE_SST_MAX_WINDOW_HOURS = 96.0
 
 
 def _level_thermo_pa_tv(
@@ -224,6 +228,9 @@ def _load_obs_prefix_from_dir(d: Path, prefix: str) -> Optional[Dict[str, np.nda
         "depth",
         "u_wind",
         "v_wind",
+        "u_oce",
+        "v_oce",
+        "ssh",
         "time",
         "rh",
         "ztd",
@@ -255,6 +262,9 @@ def _load_obs_prefix_from_dir(d: Path, prefix: str) -> Optional[Dict[str, np.nda
         "depths",
         "u_wind",
         "v_wind",
+        "u_oce",
+        "v_oce",
+        "ssh",
         "time",
         "rh",
         "ztd",
@@ -356,6 +366,13 @@ def load_station_obs_wx1(
     obs_list: List[VarObservation] = []
     stn_rows: List[Dict[str, Any]] = []
 
+    four_d = window_from_env()
+    slot_s = 0.0
+    if four_d is not None:
+        slot_s = four_d[1]
+        max_window_hours = four_d[0] / 3600.0
+        eff_sfc_win_h = max_window_hours
+
     def _in_domain_and_window(
         lat: float,
         lon: float,
@@ -377,6 +394,8 @@ def load_station_obs_wx1(
             t_off = float(t_epoch - ref_ts)
             if abs(t_off) > eff_win_h * 3600.0:
                 return None
+            if four_d is not None and t_off < -0.5 * slot_s:
+                return None
         return float(xm), float(ym), t_off
 
     # 1. Surface synoptic / AWS / METAR / WIS2 / Marine buoy observations
@@ -385,11 +404,12 @@ def load_station_obs_wx1(
         ("dwd", "dwd_poi_obs"),
         ("wis2", "wis2_obs"),
         ("metar", "global_metars"),
+        ("citizen", "citizen_obs"),
         ("global_sfc", "global_surface_obs"),
         ("marine", "marine_buoy_obs"),
     )
     for provider, prefix in surface_sources:
-        read_win_h = float(max_window_hours) if provider == "marine" else eff_sfc_win_h
+        read_win_h = max(float(max_window_hours), MARINE_SST_MAX_WINDOW_HOURS) if provider == "marine" else eff_sfc_win_h
         data = _read_obs_prefix(odir, prefix, valid_time_utc=valid_time_utc, max_window_hours=read_win_h)
         if data is None:
             continue
@@ -420,11 +440,12 @@ def load_station_obs_wx1(
             if chk is None:
                 continue
             xm, ym, t_off = chk
-            loc_key = (round(lat, 3), round(lon, 3))
+            loc_key = (round(lat, 3), round(lon, 3), round(t_off / slot_s) if slot_s else 0)
             prev = best_by_loc.get(loc_key)
             if prev is None or abs(t_off) < prev[0]:
                 best_by_loc[loc_key] = (abs(t_off), idx, xm, ym, t_off)
 
+        err = 2.0 if provider == "citizen" else 1.0   # minder vertrouwen in consumentensensoren
         for _, idx, xm, ym, t_off in sorted(best_by_loc.values(), key=lambda x: x[1]):
             lat = float(lats[idx])
             lon = float(lons[idx])
@@ -435,6 +456,7 @@ def load_station_obs_wx1(
 
             sst_val = float(ssts[idx])
             if math.isfinite(sst_val) and 271.0 <= sst_val <= 310.0:
+                sigma_sst = math.hypot(0.8, 0.25 * abs(t_off) / 86400.0)
                 obs_list.append(
                     VarObservation(
                         station_id=sid,
@@ -443,7 +465,7 @@ def load_station_obs_wx1(
                         lon=lon,
                         alt_m=0.0,
                         value=sst_val,
-                        error_variance=0.8**2,
+                        error_variance=sigma_sst**2,
                         time_offset_sec=t_off,
                     )
                 )
@@ -462,7 +484,7 @@ def load_station_obs_wx1(
                         lon=lon,
                         alt_m=elev,
                         value=t_val,
-                        error_variance=1.2**2,
+                        error_variance=(1.2 * err)**2,
                         time_offset_sec=t_off,
                     )
                 )
@@ -483,7 +505,7 @@ def load_station_obs_wx1(
                         lon=lon,
                         alt_m=elev,
                         value=p_stn,
-                        error_variance=120.0**2,
+                        error_variance=(120.0 * err)**2,
                         time_offset_sec=t_off,
                     )
                 )
@@ -502,7 +524,7 @@ def load_station_obs_wx1(
                         lon=lon,
                         alt_m=elev,
                         value=qv_sfc,
-                        error_variance=0.0012**2,
+                        error_variance=(0.0012 * err)**2,
                         time_offset_sec=t_off,
                     )
                 )
@@ -541,6 +563,7 @@ def load_station_obs_wx1(
                 stn_rows.append(
                     {
                         "provider": provider,
+                        "t_off": t_off,
                         "station_id": sid,
                         "lat": lat,
                         "lon": lon,
@@ -558,6 +581,8 @@ def load_station_obs_wx1(
     seen_upper_providers: set[str] = set()
     for provider, prefix in (
         ("radiosonde", "radiosonde_obs"),
+        ("atms", "atms_tretr"),
+        ("gnssro", "gnssro_obs"),
         ("sondehub", "sondehub_soundings"),
         ("sondehub", "sondehub_batch_soundings"),
     ):
@@ -750,7 +775,12 @@ def load_station_obs_wx1(
             )
 
     # 4b. Copernicus / Coriolis GDAC Argo float near-surface (5 m) in-situ temperature -> SST observations
-    argo_data = _read_obs_prefix(odir, "argo_ocean_profiles", valid_time_utc=valid_time_utc, max_window_hours=max_window_hours)
+    argo_data = _read_obs_prefix(
+        odir,
+        "argo_ocean_profiles",
+        valid_time_utc=valid_time_utc,
+        max_window_hours=max(float(max_window_hours), MARINE_SST_MAX_WINDOW_HOURS),
+    )
     if argo_data is not None and "temp" in argo_data:
         a_lats = np.asarray(argo_data["lat"], dtype=np.float64)
         a_lons = np.asarray(argo_data["lon"], dtype=np.float64)
@@ -777,55 +807,61 @@ def load_station_obs_wx1(
                     )
 
     # 5. Spatial TITAN Buddy Check QC on surface stations (t2m, ps/mslp, wind u/v)
-    if enable_titan_qc and len(stn_rows) >= 4:
-        lats_qc = np.array([r["lat"] for r in stn_rows], dtype=np.float64)
-        lons_qc = np.array([r["lon"] for r in stn_rows], dtype=np.float64)
-        elev_qc = np.array([r["elev_m"] for r in stn_rows], dtype=np.float64)
-        sid_by_row = [r["station_id"] for r in stn_rows]
-        rejected_pairs: set[Tuple[str, str]] = set()
-        total_rejected = 0
+    groups: Dict[int, List[Dict[str, Any]]] = {}
+    for row in stn_rows:
+        groups.setdefault(round(row["t_off"] / slot_s) if slot_s else 0, []).append(row)
+    for rows in groups.values():
+        if enable_titan_qc and len(rows) >= 4:
+            lats_qc = np.array([r["lat"] for r in rows], dtype=np.float64)
+            lons_qc = np.array([r["lon"] for r in rows], dtype=np.float64)
+            elev_qc = np.array([r["elev_m"] for r in rows], dtype=np.float64)
+            sid_by_row = [r["station_id"] for r in rows]
+            rejected_pairs: set[Tuple[str, str]] = set()
+            total_rejected = 0
 
-        t2m_vals = np.array([r["t2m_k"] for r in stn_rows], dtype=np.float64)
-        if np.count_nonzero(np.isfinite(t2m_vals)) >= 4:
-            p_t, st_t = run_titan_buddy_check(lats_qc, lons_qc, elev_qc, t2m_vals, var_type="t2m")
-            for idx_r, row in enumerate(stn_rows):
-                if np.isfinite(t2m_vals[idx_r]) and not p_t[idx_r]:
-                    rejected_pairs.add((sid_by_row[idx_r], "t2m"))
-                    row["t2m_k"] = float("nan")
-            total_rejected += int(st_t.get("rejected", 0))
+            t2m_vals = np.array([r["t2m_k"] for r in rows], dtype=np.float64)
+            if np.count_nonzero(np.isfinite(t2m_vals)) >= 4:
+                p_t, st_t = run_titan_buddy_check(lats_qc, lons_qc, elev_qc, t2m_vals, var_type="t2m")
+                for idx_r, row in enumerate(rows):
+                    if np.isfinite(t2m_vals[idx_r]) and not p_t[idx_r]:
+                        rejected_pairs.add((sid_by_row[idx_r], "t2m"))
+                        row["t2m_k"] = float("nan")
+                total_rejected += int(st_t.get("rejected", 0))
 
-        mslp_vals = np.array([r["mslp_pa"] for r in stn_rows], dtype=np.float64)
-        if np.count_nonzero(np.isfinite(mslp_vals)) >= 4:
-            p_p, st_p = run_titan_buddy_check(
-                lats_qc, lons_qc, np.zeros_like(elev_qc), mslp_vals, var_type="psfc"
-            )
-            for idx_r, row in enumerate(stn_rows):
-                if np.isfinite(mslp_vals[idx_r]) and not p_p[idx_r]:
-                    rejected_pairs.add((sid_by_row[idx_r], "ps"))
-                    row["mslp_pa"] = float("nan")
-            total_rejected += int(st_p.get("rejected", 0))
+            mslp_vals = np.array([r["mslp_pa"] for r in rows], dtype=np.float64)
+            if np.count_nonzero(np.isfinite(mslp_vals)) >= 4:
+                p_p, st_p = run_titan_buddy_check(
+                    lats_qc, lons_qc, np.zeros_like(elev_qc), mslp_vals, var_type="psfc"
+                )
+                for idx_r, row in enumerate(rows):
+                    if np.isfinite(mslp_vals[idx_r]) and not p_p[idx_r]:
+                        rejected_pairs.add((sid_by_row[idx_r], "ps"))
+                        row["mslp_pa"] = float("nan")
+                total_rejected += int(st_p.get("rejected", 0))
 
-        u_vals = np.array([r["u10_ms"] for r in stn_rows], dtype=np.float64)
-        v_vals = np.array([r["v10_ms"] for r in stn_rows], dtype=np.float64)
-        if np.count_nonzero(np.isfinite(u_vals) & np.isfinite(v_vals)) >= 4:
-            p_u, st_u = run_titan_buddy_check(lats_qc, lons_qc, elev_qc, u_vals, var_type="u10m")
-            p_v, st_v = run_titan_buddy_check(lats_qc, lons_qc, elev_qc, v_vals, var_type="v10m")
-            for idx_r, row in enumerate(stn_rows):
-                if np.isfinite(u_vals[idx_r]) and (not p_u[idx_r] or not p_v[idx_r]):
-                    rejected_pairs.add((sid_by_row[idx_r], "u_geo"))
-                    rejected_pairs.add((sid_by_row[idx_r], "v_geo"))
-                    row["u10_ms"] = float("nan")
-                    row["v10_ms"] = float("nan")
-            total_rejected += max(int(st_u.get("rejected", 0)), int(st_v.get("rejected", 0)))
+            u_vals = np.array([r["u10_ms"] for r in rows], dtype=np.float64)
+            v_vals = np.array([r["v10_ms"] for r in rows], dtype=np.float64)
+            if np.count_nonzero(np.isfinite(u_vals) & np.isfinite(v_vals)) >= 4:
+                p_u, st_u = run_titan_buddy_check(lats_qc, lons_qc, elev_qc, u_vals, var_type="u10m")
+                p_v, st_v = run_titan_buddy_check(lats_qc, lons_qc, elev_qc, v_vals, var_type="v10m")
+                for idx_r, row in enumerate(rows):
+                    if np.isfinite(u_vals[idx_r]) and (not p_u[idx_r] or not p_v[idx_r]):
+                        rejected_pairs.add((sid_by_row[idx_r], "u_geo"))
+                        rejected_pairs.add((sid_by_row[idx_r], "v_geo"))
+                        row["u10_ms"] = float("nan")
+                        row["v10_ms"] = float("nan")
+                total_rejected += max(int(st_u.get("rejected", 0)), int(st_v.get("rejected", 0)))
 
-        if rejected_pairs:
-            obs_list = [o for o in obs_list if (o.station_id, o.var_type) not in rejected_pairs]
-            logger.info(
-                "TITAN spatial QC filtered %d surface station-variable pairs across %d surface stations",
-                total_rejected,
-                len(stn_rows),
-            )
+            if rejected_pairs:
+                obs_list = [o for o in obs_list if (o.station_id, o.var_type) not in rejected_pairs]
+                logger.info(
+                    "TITAN spatial QC filtered %d surface station-variable pairs across %d surface stations",
+                    total_rejected,
+                    len(rows),
+                )
 
+    if four_d is not None:
+        stn_rows = [r for r in stn_rows if abs(r["t_off"]) <= 2700.0]
     return obs_list, stn_rows
 
 
@@ -1093,8 +1129,49 @@ def run_domain_3dvar(
             ai_da_blend=ai_da_blend,
             valid_time_utc=valid_time_utc,
         )
-    if da_engine != "classical":
-        raise ValueError(f"Unsupported da_engine='{da_engine}'; expected 'classical' or 'ai_4dvar'.")
+    if da_engine not in ("classical", "4dvar"):
+        raise ValueError(f"Unsupported da_engine='{da_engine}'; expected 'classical', '4dvar' or 'ai_4dvar'.")
+
+    def _wrap_4d(dom_spec, base_hop, bg_dict, y_idx=None, x_idx=None):
+        win = window_from_env() or (6 * 3600.0, 3600.0)
+        dx = dom_spec.dx_m / np.maximum(dom_spec.map_factor, 0.05)
+        adv = AdvectionModel(bg_dict["u"], bg_dict["v"], np.maximum(dx, 100.0), dom_spec.dy_m, win[1],
+                             periodic=bool(dom_spec.is_periodic_lon))
+        tlm = os.environ.get("TEMPEST_4DVAR_TLM", "full")
+        model = adv if tlm == "advection" else LinearDynamics(dom_spec, base_hop, bg_dict, win[1])
+        op = FourDObsOperator(base_hop, model, *win, background_model=adv)
+        traj_dir = os.environ.get("TEMPEST_4DVAR_TRAJ_DIR")
+        traj = _tempest_trajectory(traj_dir, bg_dict, op, y_idx, x_idx) if traj_dir else None
+        logger.info("[%s] 4D-Var: venster=%.1fh slots=%d | TL/AD=%s (substappen/slot=%d) | baan=%s",
+                    dom_spec.name, win[0] / 3600.0, op.n, tlm, getattr(model, "nsub", 1),
+                    "Tempest" if traj else "advectie")
+        return op, traj or op.trajectory(bg_dict)
+
+    def _tempest_trajectory(folder, bg_dict, op, y_idx, x_idx):
+        """Restartbestanden van een Tempest-forecast -> {seconden: toestand op het analyserooster}."""
+        from tempest_v2.ic_builder import load_tempest_restart_wx1
+
+        traj = {0.0: bg_dict}
+        for path in sorted(Path(folder).glob("*.wx1")):
+            st, _, meta = load_tempest_restart_wx1(path)
+            t = (datetime.datetime.fromisoformat(meta["valid_time_utc"].replace("Z", "+00:00")) - valid_time_utc).total_seconds()
+            k = int(round(t / op.slot_sec))
+            if k < 1 or k > op.n or abs(t - k * op.slot_sec) > 60.0:
+                continue
+            u, v = unstagger_uv(st["u"], st["v"])
+            full = {"u": u, "v": v, "theta_p": st["theta_p"], "pi_p": st["pi_p"], "qv": st["qv"]}
+            sub = {key: np.array(a if y_idx is None else a[:, y_idx, :][:, :, x_idx], dtype=np.float32) for key, a in full.items()}
+            # ps uit de verandering van de onderste Exner-druk
+            p_new = np.maximum(1e-4, op.hop.pi_bar[0] + sub["pi_p"][0])
+            p_old = np.maximum(1e-4, op.hop.pi_bar[0] + bg_dict["pi_p"][0])
+            sub["ps"] = (bg_dict["ps"] * (p_new / p_old) ** (1.0 / KAPPA)).astype(np.float32)
+            if "sst" in bg_dict:
+                sub["sst"] = bg_dict["sst"]
+            traj[k * op.slot_sec] = sub
+        if len(traj) != op.n + 1:
+            logger.warning("Tempest-baan onvolledig (%d/%d); terugval op advectie", len(traj) - 1, op.n)
+            return None
+        return traj
 
     t0_var = time.perf_counter()
     hs = np.asarray(hs_m, dtype=np.float64)
@@ -1248,6 +1325,8 @@ def run_domain_3dvar(
             len(eff_obs),
             c_traj is not None,
         )
+        if da_engine == "4dvar":
+            c_hop, c_traj = _wrap_4d(c_spec, c_hop, c_bg, y_idx, x_idx)
         c_res = solve_3dvar_pcg(c_bg, eff_obs, c_hop, c_filter, cfg, balance_op=c_bal, land_mask=c_lsm, trajectory=c_traj)
 
         # Memory-frugal separable 1D float32 prolongation one variable at a time (no simultaneous 5-var fine_inc/updated_c copies)
@@ -1402,6 +1481,8 @@ def run_domain_3dvar(
             len(eff_obs),
             eff_traj is not None,
         )
+        if da_engine == "4dvar":
+            hop, eff_traj = _wrap_4d(spec, hop, bg_centered)
         res = solve_3dvar_pcg(
             bg_centered,
             eff_obs,

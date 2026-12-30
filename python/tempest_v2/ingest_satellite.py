@@ -34,6 +34,19 @@ GOES16_S3_BASE = "https://noaa-goes16.s3.amazonaws.com"
 HIMAWARI9_S3_BASE = "https://noaa-himawari9.s3.amazonaws.com"
 
 
+def _scan_epoch(name: str) -> float:
+    """Starttijd uit de bestandsnaam: GOES sYYYYJJJHHMMSSt, Himawari sYYYYMMDDHHMMSSt."""
+    import datetime as _dt
+    import re as _re
+
+    m = _re.search(r"_s(\d{14,15})_", name)
+    if not m:
+        return float("nan")
+    d = m.group(1)
+    fmt, n = ("%Y%m%d%H%M%S", 14) if len(d) == 15 else ("%Y%j%H%M%S", 13)
+    return _dt.datetime.strptime(d[:n], fmt).replace(tzinfo=_dt.timezone.utc).timestamp()
+
+
 def _norm_lon_arr(lon: np.ndarray) -> np.ndarray:
     return ((np.asarray(lon, dtype=np.float64) + 180.0) % 360.0) - 180.0
 
@@ -215,6 +228,7 @@ def ingest_amv_cloud_drift_winds(out_wx1: Path, da_hours: float = 6.0) -> int:
             ("pressure", p_v, "Pa"),
             ("latitude", lat_v, "degrees_north"),
             ("longitude", lon_v, "degrees_east"),
+            ("time", np.full(len(u_v), _scan_epoch(local_nc.name)), "seconds_since_epoch"),
         ]:
             v_path = out_wx1.with_name(f"{base}_{name}.wx1")
             wx1.write_array(
@@ -316,6 +330,7 @@ def ingest_jma_himawari_winds(out_wx1: Path, da_hours: float = 6.0) -> int:
             ("pressure", p_v, "Pa"),
             ("latitude", lat_v, "degrees_north"),
             ("longitude", lon_v, "degrees_east"),
+            ("time", np.full(len(u_v), _scan_epoch(local_nc.name)), "seconds_since_epoch"),
         ]:
             v_path = out_wx1.with_name(f"{base}_{name}.wx1")
             wx1.write_array(
